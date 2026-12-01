@@ -15,7 +15,11 @@ repository (`docs/hardware.md`, `boot.md`, `host-protocol.md`, `runtime.md`,
 |---|---|
 | `driver/` | kernel module `spurs.ko` (out of tree) |
 | `include/uapi/linux/spurs.h` | user interface: ioctls, command and transfer buffers |
+| `lib/` | libspurs: SP3 runtime access and hardware video decoding (`spurs.h`, `spurs_vdec.h`) |
+| `spu/` | SPU programs for the card runtime: `vdec/vdec.elf`, the decoder control program |
+| `sim/` | card simulator for testing without hardware (`SPURS_SIM=.../libspurs-sim.so`) |
 | `tools/spurs-bringup/` | card bring-up and test tool, with a minimal SPU test program |
+| `tools/spurs-vdec-test/` | decodes a stream on the card and compares every picture with libavcodec |
 
 ## Driver
 
@@ -58,6 +62,35 @@ of the spursengine repository and checks its DMA output.
 
 Order for a first card: `info` (answers MSI and BAR size), `boot`,
 `version`, `hello`.
+
+## libspurs
+
+`lib/` (`make -C lib`, needs the SPU toolchain for the embedded `vdec.elf`):
+
+- `spurs.h`: sessions, card memory (transfers of any size and alignment),
+  queues, semaphores, wait multiple, SPE threads, system services, SPU
+  program loading. Functions return 0, an SP3 result code or `-errno`.
+- `spurs_vdec.h`: MPEG-2 / H.264 decoding on the hardware decoders. The
+  host feeds access units with a PTS and gets NV12 pictures in display
+  order. `vdec.elf` (GPL, no Toshiba code) runs on an SPE of the card: it
+  creates the decoder service, feeds its stream ring from a host-written
+  input ring (one PES packet per access unit), converts each decoded
+  picture from the decoder's tiled frame memory into an NV12 output slot
+  and hands it to the host.
+
+## Testing without a card
+
+`SPURS_SIM=$PWD/sim/libspurs-sim.so` makes libspurs use the simulator:
+the driver interface, the SP3 runtime ops (host and SPU side), SPU threads
+in the `spuemu` interpreter of the spursengine repository, and a model of
+the decoder services (libavcodec decodes the PES stream, pictures go into
+the tiled frame memory as documented). It checks everything between an
+application and the hardware decoder, but not the hardware itself: the
+frame memory positions are the documented ones.
+
+`make -C tools/spurs-vdec-test check` decodes progressive and interlaced
+MPEG-2 and H.264 streams (CIF to 1080p) through it and compares every
+picture with libavcodec.
 
 ## License
 
