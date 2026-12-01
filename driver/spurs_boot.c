@@ -106,7 +106,9 @@ static int spurs_fw_to_window(struct spurs_dev *d, size_t off, u32 dst, size_t n
 	while (n) {
 		size_t c = min_t(size_t, n, FW_CHUNK - off % FW_CHUNK);
 
-		memcpy_toio(d->mmio + BOOT_WINDOW + dst, d->fw_chunk[off / FW_CHUNK].va + off % FW_CHUNK, c);
+		/* 32-bit stores into the SCP instruction memory, byte order kept */
+		__iowrite32_copy(d->mmio + BOOT_WINDOW + dst,
+				 d->fw_chunk[off / FW_CHUNK].va + off % FW_CHUNK, DIV_ROUND_UP(c, 4));
 		off += c;
 		dst += c;
 		n -= c;
@@ -221,18 +223,22 @@ void spurs_boot_request(struct spurs_dev *d, u32 v)
 int spurs_boot(struct spurs_dev *d, u32 flags)
 {
 	struct device *dev = &d->pdev->dev;
+	struct spurs_session *s;
+	bool replace;
 	long t;
 	int ret;
 
+	mutex_lock(&d->boot_lock);
 	mutex_lock(&d->lock);
+	if (d->dead) {
+		ret = -ENODEV;
+		goto out;
+	}
 	if (d->fw_state == SPURS_FW_RUNNING && !(flags & SPURS_BOOT_FORCE)) {
-		mutex_unlock(&d->lock);
-		return 0;
+		ret = 0;
+		goto out;
 	}
-	if (d->fw_state == SPURS_FW_BOOTING || d->fw_state == SPURS_FW_INITTING) {
-		mutex_unlock(&d->lock);
-		return -EBUSY;
-	}
+	replace = d->fw_state == SPURS_FW_RUNNING || d->fw_state == SPURS_FW_PANIC;
 	mutex_unlock(&d->lock);
 
 	if (d->fw_state == SPURS_FW_RUNNING)
@@ -241,7 +247,15 @@ int spurs_boot(struct spurs_dev *d, u32 flags)
 	cancel_work_sync(&d->boot_work);
 
 	mutex_lock(&d->lock);
+	spurs_scp_hold(d);
+	d->fw_state = SPURS_FW_HALTED;
 	spurs_fail_all(d, -ECANCELED);
+	/* the old runtime's sessions and objects are gone */
+	if (replace)
+		list_for_each_entry(s, &d->sessions, node) {
+			s->reject = true;
+			wake_up_interruptible(&s->event_wq);
+		}
 	if (!d->fw_chunks) {
 		ret = spurs_fw_load(d);
 		if (ret)
@@ -282,6 +296,7 @@ int spurs_boot(struct spurs_dev *d, u32 flags)
 	d->fw_state = SPURS_FW_HALTED;
 out:
 	mutex_unlock(&d->lock);
+	mutex_unlock(&d->boot_lock);
 	return ret;
 }
 
@@ -290,7 +305,7 @@ void spurs_boot_work(struct work_struct *w)
 {
 	struct spurs_dev *d = container_of(w, struct spurs_dev, boot_work);
 	__be32 cfg[4];
-	u16 status;
+	u16 status = 0;
 	int ret;
 
 	mutex_lock(&d->lock);
@@ -321,6 +336,7 @@ void spurs_fatal(struct spurs_dev *d, u32 code)
 
 	dev_err(&d->pdev->dev, "firmware failure %08x in state %u\n", code, d->fw_state);
 	cancel_delayed_work(&d->heartbeat);
+	d->reset_state = 0;
 	spurs_scp_hold(d);
 	if (d->fw_state == SPURS_FW_BOOTING || d->fw_state == SPURS_FW_INITTING)
 		d->boot_result = -EIO;
@@ -394,18 +410,27 @@ void spurs_heartbeat(struct work_struct *w)
 int spurs_suspend_fw(struct spurs_dev *d)
 {
 	struct spurs_session *s;
+	struct spurs_req *r, *n;
 	u16 status = 0;
 	int ret;
 
 	mutex_lock(&d->lock);
 	if (d->fw_state != SPURS_FW_RUNNING) {
+		/* also ends a boot in progress */
 		spurs_scp_hold(d);
+		if (d->fw_state == SPURS_FW_BOOTING || d->fw_state == SPURS_FW_INITTING)
+			d->boot_result = -ECANCELED;
 		d->fw_state = SPURS_FW_HALTED;
 		mutex_unlock(&d->lock);
+		wake_up_all(&d->state_wq);
 		return 0;
 	}
 	list_for_each_entry(s, &d->sessions, node)
 		s->reject = true;
+	/* unsent user commands must not run after ENTER_D3 */
+	list_for_each_entry_safe(r, n, &d->queue, node)
+		if (r->cmd_type == CMD_TYPE_USER)
+			spurs_fail_req(d, r, -ECANCELED);
 	mutex_unlock(&d->lock);
 
 	ret = spurs_sys_cmd(d, SP3_SC_ENTER_D3, NULL, 0, &status);

@@ -10,6 +10,7 @@
 #include <linux/completion.h>
 #include <linux/firmware.h>
 #include <linux/idr.h>
+#include <linux/kref.h>
 #include <linux/list.h>
 #include <linux/miscdevice.h>
 #include <linux/mutex.h>
@@ -133,6 +134,7 @@ struct spurs_req {
 	u8 pkt[CMD_SLOT_SIZE];		/* packet image, big-endian */
 	u8 res[CMD_SLOT_SIZE];		/* response copy */
 	int result;
+	bool counted;			/* in sid_refs */
 	bool sent;
 	bool abandoned;
 	struct completion done;
@@ -146,6 +148,8 @@ struct spurs_req {
 };
 
 struct spurs_dev {
+	struct kref ref;		/* device, open files */
+	bool dead;			/* removed; files may still be open */
 	struct pci_dev *pdev;
 	void __iomem *mmio;
 	resource_size_t bar_size;
@@ -161,6 +165,7 @@ struct spurs_dev {
 
 	/* protocol state, process context (threaded irq, ioctl, work) */
 	struct mutex lock;
+	struct mutex boot_lock;		/* one boot at a time */
 	u32 fw_state;
 	u32 clk_mode, alert, busy;
 	bool heartbeat_pending;
@@ -193,6 +198,9 @@ struct spurs_dev {
 
 	struct ida sid_ida;
 	struct list_head sessions;
+	/* user requests per session id; a closed session's id stays taken until 0 */
+	u16 sid_refs[SPURS_SESSIONS];
+	DECLARE_BITMAP(sid_closed, SPURS_SESSIONS);
 
 	/* console (mailbox 3) */
 	char con[256];
@@ -231,6 +239,7 @@ extern unsigned int spurs_pci_inorder, spurs_gpio_d3hot, spurs_xdr_test, spurs_s
 extern unsigned int spurs_wdt_api_switch;
 
 /* spurs_main.c */
+void spurs_dev_put(struct spurs_dev *d);
 int spurs_dma_alloc(struct spurs_dev *d, struct spurs_dma *m, size_t size);
 void spurs_dma_free(struct spurs_dev *d, struct spurs_dma *m);
 void spurs_drain_mailboxes(struct spurs_dev *d);
@@ -256,6 +265,7 @@ void spurs_responses(struct spurs_dev *d, u32 v);
 void spurs_events(struct spurs_dev *d, u32 v);
 void spurs_trace(struct spurs_dev *d, u32 v);
 void spurs_fail_all(struct spurs_dev *d, int err);
+void spurs_fail_req(struct spurs_dev *d, struct spurs_req *r, int err);
 int spurs_sys_cmd(struct spurs_dev *d, u16 op, const void *data, u16 len, u16 *status);
 int spurs_user_cmd(struct spurs_session *s, struct spurs_cmd *cmd);
 int spurs_user_xfer(struct spurs_session *s, struct spurs_xfer *x);

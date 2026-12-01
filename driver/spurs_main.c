@@ -105,7 +105,7 @@ static irqreturn_t spurs_irq(int irq, void *arg)
 		}
 	}
 	/* hold the card's further mailbox interrupts until the thread ran */
-	if (!(d->mb_pending & BIT(7)) && spurs_fw_up(d))
+	if (!(d->mb_pending & BIT(7)) && spurs_fw_up(d) && !READ_ONCE(d->reset_state))
 		spurs_mbox(d, 7, MBOX_MASK_REQUEST | 0x7f);
 	spin_unlock(&d->mb_lock);
 
@@ -137,9 +137,14 @@ static irqreturn_t spurs_irq_thread(int irq, void *arg)
 		pending = d->mb_pending;
 		memcpy(val, d->mb_val, sizeof(val));
 		d->mb_pending = 0;
-		spin_unlock_irq(&d->mb_lock);
-		if (!pending)
+		if (!pending) {
+			/* unmask; mailboxes 4 and 5 stay masked */
+			if (!mb7 && spurs_fw_up(d) && !READ_ONCE(d->reset_state))
+				spurs_mbox(d, 7, MBOX_MASK_REQUEST | BIT(4) | BIT(5));
+			spin_unlock_irq(&d->mb_lock);
 			break;
+		}
+		spin_unlock_irq(&d->mb_lock);
 
 		mutex_lock(&d->lock);
 		if (pending & BIT(0)) {
@@ -175,16 +180,13 @@ static irqreturn_t spurs_irq_thread(int irq, void *arg)
 		}
 		mutex_unlock(&d->lock);
 	}
-
-	if (!mb7 && spurs_fw_up(d))
-		spurs_mbox(d, 7, MBOX_MASK_REQUEST);
 	return IRQ_HANDLED;
 }
 
 static void spurs_get_info(struct spurs_dev *d, struct spurs_info *i)
 {
 	struct pci_dev *p = d->pdev;
-	u32 r = spurs_rd(d, REG_SY_REVISION);
+	u32 r = READ_ONCE(d->dead) ? 0 : spurs_rd(d, REG_SY_REVISION);
 
 	memset(i, 0, sizeof(*i));
 	i->vendor = p->vendor;
@@ -207,20 +209,48 @@ static void spurs_get_info(struct spurs_dev *d, struct spurs_info *i)
 	mutex_unlock(&d->lock);
 }
 
+static void spurs_dev_release(struct kref *ref)
+{
+	struct spurs_dev *d = container_of(ref, struct spurs_dev, ref);
+
+	ida_destroy(&d->sid_ida);
+	pci_dev_put(d->pdev);
+	kfree(d);
+}
+
+void spurs_dev_put(struct spurs_dev *d)
+{
+	kref_put(&d->ref, spurs_dev_release);
+}
+
 static int spurs_open(struct inode *inode, struct file *f)
 {
 	struct spurs_dev *d = container_of(f->private_data, struct spurs_dev, misc);
-	struct spurs_session *s = spurs_session_open(d);
+	struct spurs_session *s;
 
-	if (IS_ERR(s))
+	mutex_lock(&d->lock);
+	if (d->dead) {
+		mutex_unlock(&d->lock);
+		return -ENODEV;
+	}
+	kref_get(&d->ref);
+	mutex_unlock(&d->lock);
+	s = spurs_session_open(d);
+	if (IS_ERR(s)) {
+		spurs_dev_put(d);
 		return PTR_ERR(s);
+	}
 	f->private_data = s;
 	return 0;
 }
 
 static int spurs_release(struct inode *inode, struct file *f)
 {
-	spurs_session_close(f->private_data);
+	struct spurs_session *s = f->private_data;
+	struct spurs_dev *d = s->dev;
+
+	spurs_session_close(s);
+	spurs_dev_put(d);
 	return 0;
 }
 
@@ -231,6 +261,8 @@ static long spurs_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	void __user *up = (void __user *)arg;
 	long ret;
 
+	if (READ_ONCE(d->dead))
+		return -ENODEV;
 	switch (cmd) {
 	case SPURS_IOC_INFO: {
 		struct spurs_info i;
@@ -361,46 +393,58 @@ static int spurs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	u32 r;
 	int ret;
 
-	d = devm_kzalloc(dev, sizeof(*d), GFP_KERNEL);
+	d = kzalloc(sizeof(*d), GFP_KERNEL);
 	if (!d)
 		return -ENOMEM;
-	d->pdev = pdev;
+	kref_init(&d->ref);
+	d->pdev = pci_dev_get(pdev);
+	ida_init(&d->sid_ida);
 	pci_set_drvdata(pdev, d);
 
 	ret = pcim_enable_device(pdev);
 	if (ret)
-		return ret;
+		goto err_put;
 	d->bar_size = pci_resource_len(pdev, 0);
-	if (!(pci_resource_flags(pdev, 0) & IORESOURCE_MEM) || d->bar_size < SPURS_BAR_MIN)
-		return dev_err_probe(dev, -ENODEV, "BAR0 %pR too small\n", &pdev->resource[0]);
+	if (!(pci_resource_flags(pdev, 0) & IORESOURCE_MEM) || d->bar_size < SPURS_BAR_MIN) {
+		ret = dev_err_probe(dev, -ENODEV, "BAR0 %pR too small\n", &pdev->resource[0]);
+		goto err_put;
+	}
 	d->mmio = pcim_iomap_region(pdev, 0, SPURS_NAME);
-	if (IS_ERR(d->mmio))
-		return PTR_ERR(d->mmio);
+	if (IS_ERR(d->mmio)) {
+		ret = PTR_ERR(d->mmio);
+		goto err_put;
+	}
 	pci_set_master(pdev);
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
 	if (ret)
 		ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret)
-		return ret;
+		goto err_put;
+	/* bounce buffers keep the offset in the 4 KB card page */
+	dma_set_min_align_mask(dev, 0xfff);
 
 	spin_lock_init(&d->mb_lock);
 	mutex_init(&d->lock);
+	mutex_init(&d->boot_lock);
 	init_waitqueue_head(&d->state_wq);
 	init_waitqueue_head(&d->tag_wq);
 	INIT_LIST_HEAD(&d->queue);
 	INIT_LIST_HEAD(&d->inflight);
 	INIT_LIST_HEAD(&d->sessions);
-	ida_init(&d->sid_ida);
 	INIT_WORK(&d->boot_work, spurs_boot_work);
 	INIT_DELAYED_WORK(&d->heartbeat, spurs_heartbeat);
 
 	r = spurs_rd(d, REG_SY_SCPRST);
-	if (r == SCP_RESET_VALUE)
-		return dev_err_probe(dev, -ENODEV, "no response from the card\n");
+	if (r == SCP_RESET_VALUE) {
+		ret = dev_err_probe(dev, -ENODEV, "no response from the card\n");
+		goto err_put;
+	}
 	spurs_drain_mailboxes(d);
 	ret = spurs_scp_hold(d);
-	if (ret)
-		return dev_err_probe(dev, ret, "can not hold the SCP in reset\n");
+	if (ret) {
+		dev_err_probe(dev, ret, "can not hold the SCP in reset\n");
+		goto err_put;
+	}
 	d->fw_state = SPURS_FW_HALTED;
 
 	ret = spurs_rings_alloc(d);
@@ -446,6 +490,9 @@ err_vec:
 	pci_free_irq_vectors(pdev);
 err_rings:
 	spurs_rings_free(d);
+err_put:
+	pci_set_drvdata(pdev, NULL);
+	spurs_dev_put(d);
 	return ret;
 }
 
@@ -466,16 +513,31 @@ static void spurs_shutdown_fw(struct spurs_dev *d)
 static void spurs_remove(struct pci_dev *pdev)
 {
 	struct spurs_dev *d = pci_get_drvdata(pdev);
+	struct spurs_session *s;
 
 	debugfs_remove(d->debugfs);
 	misc_deregister(&d->misc);
 	spurs_shutdown_fw(d);
 	free_irq(pci_irq_vector(pdev, 0), d);
 	pci_free_irq_vectors(pdev);
+
+	/* open files keep d; they see dead and touch neither MMIO nor DMA */
+	mutex_lock(&d->boot_lock);
+	mutex_lock(&d->lock);
+	d->dead = true;
+	spurs_fail_all(d, -ENODEV);
+	list_for_each_entry(s, &d->sessions, node) {
+		s->reject = true;
+		wake_up_interruptible(&s->event_wq);
+	}
 	spurs_rings_free(d);
 	spurs_fw_free(d);
+	mutex_unlock(&d->lock);
+	mutex_unlock(&d->boot_lock);
+	wake_up_all(&d->state_wq);
+	wake_up_all(&d->tag_wq);
 	ida_free(&spurs_ids, d->id);
-	ida_destroy(&d->sid_ida);
+	spurs_dev_put(d);
 }
 
 static int spurs_suspend(struct device *dev)

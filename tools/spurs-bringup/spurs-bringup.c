@@ -289,8 +289,9 @@ static int cmd_hello(const char *elf)
 
 	open_dev();
 	session_connect();
-	elf_name = mem_create(HOST(ATTR_W) | SPE_MAPPED(ATTR_R), size, MAP_READ, &elf_ea);
-	res_name = mem_create(HOST(ATTR_R) | SPE_MAPPED(ATTR_R | ATTR_W), res_size,
+	/* HOST_EXECUTABLE: needed to delete the objects again */
+	elf_name = mem_create(HOST(ATTR_W | ATTR_X) | SPE_MAPPED(ATTR_R), size, MAP_READ, &elf_ea);
+	res_name = mem_create(HOST(ATTR_R | ATTR_X) | SPE_MAPPED(ATTR_R | ATTR_W), res_size,
 			      MAP_READ | MAP_WRITE, &res_ea);
 	printf("image %u bytes at EA %#x, result buffer at EA %#x\n", size, elf_ea, res_ea);
 	transfer(elf_name, img, size, 1);
