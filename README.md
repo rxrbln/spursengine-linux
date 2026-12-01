@@ -41,6 +41,24 @@ Module parameters mirror Toshiba's driver: `firmware`, `boot_timeout`
 `cg_disable` / `cg_delay`, `wdt_disable`, `pci_inorder`, `gpio_d3hot`,
 `xdr_test`, `sp3_info`, `wdt_api_switch`, `msi`.
 
+## Bring-up tool
+
+`tools/spurs-bringup` (`make -C tools/spurs-bringup`, `CC=` for a cross
+compiler; `SPU=` prefix of the SPU toolchain):
+
+| Command | Does |
+|---|---|
+| `spurs-bringup info` | driver view (SY_REVISION: SPEs, lanes, MeP, XDR, codec units; firmware state) and the PCI configuration space from sysfs: capabilities (MSI / MSI-X, PCIe link), BAR sizes |
+| `spurs-bringup boot [-f]` | boot the firmware (console and trace output go to the kernel log) |
+| `spurs-bringup version` | `SESSION_CONNECT` and `VERSION` of the SP3 runtime |
+| `spurs-bringup hello [hello.elf]` | load and run an SPU program through the documented SP3 path (memory create / map, transfer, thread create, blocking resume) and read its result back |
+
+`make -C tools/spurs-bringup test` runs `hello.elf` in the SPU interpreter
+of the spursengine repository and checks its DMA output.
+
+Order for a first card: `info` (answers MSI and BAR size), `boot`,
+`version`, `hello`.
+
 ## License
 
 GPL-2.0, see [COPYING](COPYING).
