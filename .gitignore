@@ -14,3 +14,4 @@ Module.symvers
 *.so
 /tools/spurs-bringup/test/hello_emu
 /tmp/
+/tools/spurs-vdec-test/spurs-vdec-test

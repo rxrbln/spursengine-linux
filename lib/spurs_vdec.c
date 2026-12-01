@@ -19,6 +19,7 @@ extern const uint8_t spurs_vdec_elf[], spurs_vdec_elf_end[];
 
 #define PES_HEADER	32
 #define READY_TIMEOUT	5000
+#define SEND_RETRIES	10000	/* 1 ms apart */
 
 struct spurs_vdec {
 	struct spurs *s;
@@ -47,14 +48,21 @@ struct spurs_vdec {
 	uint8_t *rbuf;
 };
 
+/* a full command queue (status 9) drains as the SPU program runs */
 static int send_cmd(struct spurs_vdec *d, uint32_t code, uint32_t a1, uint32_t a2)
 {
+	const struct timespec pause = { 0, 1000000 };
 	uint8_t m[VDEC_CMD_SIZE] = { 0 };
+	unsigned int tries = 0;
+	int ret;
 
 	spurs_put_be32(m, code);
 	spurs_put_be32(m + 4, a1);
 	spurs_put_be32(m + 8, a2);
-	return spurs_queue_send(d->s, d->cmd_q, m, sizeof(m));
+	while ((ret = spurs_queue_send(d->s, d->cmd_q, m, sizeof(m))) == SP3_RC_OPERATION_FAILED &&
+	       ++tries < SEND_RETRIES)
+		nanosleep(&pause, NULL);
+	return ret;
 }
 
 static uint32_t si(const uint8_t *s, unsigned int off)
