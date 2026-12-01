@@ -1,0 +1,639 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Toshiba SpursEngine: command / response / event rings, sessions, page
+ * list data transfers.
+ *
+ * Copyright © 2026, René Rebe <rene@exactco.de>
+ */
+#include <linux/delay.h>
+#include <linux/mm.h>
+#include <linux/slab.h>
+#include <linux/unaligned.h>
+#include "spurs.h"
+
+#define SYS_CMD_TIMEOUT		(10 * HZ)
+#define CARD_PAGE		0x1000ULL
+
+int spurs_rings_alloc(struct spurs_dev *d)
+{
+	unsigned int units;
+	int ret;
+
+	ret = spurs_dma_alloc(d, &d->init, INIT_BLOCK_SIZE);
+	ret = ret ?: spurs_dma_alloc(d, &d->events, EVENT_SLOTS_MAX * EVENT_SLOT_SIZE);
+	ret = ret ?: spurs_dma_alloc(d, &d->trace, TRACE_SIZE);
+	ret = ret ?: spurs_dma_alloc(d, &d->cmd_ring, CMD_SLOTS_MAX * CMD_SLOT_SIZE);
+	ret = ret ?: spurs_dma_alloc(d, &d->res_ring, CMD_SLOTS_MAX * CMD_SLOT_SIZE);
+	if (ret)
+		goto fail;
+	/* one contiguous page-list chunk, as large as possible */
+	for (units = PL_UNITS; units; units /= 2)
+		if (!spurs_dma_alloc(d, &d->pl_pool, units * PL_UNIT_SIZE))
+			break;
+	if (!units) {
+		ret = -ENOMEM;
+		goto fail;
+	}
+	spurs_rings_reset(d);
+	return 0;
+fail:
+	spurs_rings_free(d);
+	return ret;
+}
+
+void spurs_rings_free(struct spurs_dev *d)
+{
+	spurs_dma_free(d, &d->init);
+	spurs_dma_free(d, &d->events);
+	spurs_dma_free(d, &d->trace);
+	spurs_dma_free(d, &d->cmd_ring);
+	spurs_dma_free(d, &d->res_ring);
+	spurs_dma_free(d, &d->pl_pool);
+}
+
+static void spurs_res_empty(u8 *slot)
+{
+	memset(slot, 0, CMD_SLOT_SIZE);
+	put_unaligned_be16(CMD_TYPE_EMPTY, slot + PKT_CMD_TYPE);
+}
+
+/* ring contents and negotiated sizes before a boot; lock held */
+void spurs_rings_reset(struct spurs_dev *d)
+{
+	unsigned int i;
+
+	memset(d->init.va, 0, d->init.size);
+	memset(d->events.va, 0, d->events.size);
+	memset(d->trace.va, 0, d->trace.size);
+	memset(d->cmd_ring.va, 0, d->cmd_ring.size);
+	for (i = 0; i < CMD_SLOTS_MAX; i++)
+		spurs_res_empty(d->res_ring.va + i * CMD_SLOT_SIZE);
+	d->n_events = d->n_cmd = d->n_res = d->n_tags = 0;
+	d->max_transfer = 0;
+	d->slot_busy = 0;
+	memset(d->slot_req, 0, sizeof(d->slot_req));
+	bitmap_zero(d->tag_used, PL_UNITS);
+	d->clk_mode = d->alert = d->busy = 0;
+}
+
+static struct spurs_req *spurs_req_alloc(void)
+{
+	struct spurs_req *r = kzalloc(sizeof(*r), GFP_KERNEL);
+
+	if (r) {
+		init_completion(&r->done);
+		r->tag = -1;
+	}
+	return r;
+}
+
+/* unpin the user pages and free the tag; lock held */
+static void spurs_req_release(struct spurs_dev *d, struct spurs_req *r)
+{
+	if (r->mapped)
+		dma_unmap_sgtable(&d->pdev->dev, &r->sgt, r->dir, 0);
+	r->mapped = false;
+	if (r->sgt.sgl)
+		sg_free_table(&r->sgt);
+	r->sgt.sgl = NULL;
+	if (r->pages)
+		unpin_user_pages_dirty_lock(r->pages, r->npages, r->dir == DMA_FROM_DEVICE);
+	kvfree(r->pages);
+	r->pages = NULL;
+	if (r->tag >= 0) {
+		clear_bit(r->tag, d->tag_used);
+		wake_up(&d->tag_wq);
+	}
+	r->tag = -1;
+}
+
+static void spurs_req_free(struct spurs_dev *d, struct spurs_req *r)
+{
+	spurs_req_release(d, r);
+	kfree(r);
+}
+
+/* complete a request; abandoned ones are freed here; lock held */
+static void spurs_req_finish(struct spurs_dev *d, struct spurs_req *r, int result)
+{
+	list_del_init(&r->node);
+	r->result = result;
+	if (r->abandoned)
+		spurs_req_free(d, r);
+	else
+		complete(&r->done);
+}
+
+/* fill free command slots and ring the doorbell once all slots are acked */
+static void spurs_dispatch(struct spurs_dev *d)
+{
+	u32 bell = 0;
+	unsigned int i;
+
+	if (d->slot_busy || d->fw_state != SPURS_FW_RUNNING)
+		return;
+	for (i = 0; i < d->n_cmd && !list_empty(&d->queue); i++) {
+		struct spurs_req *r = list_first_entry(&d->queue, struct spurs_req, node);
+		unsigned int len = get_unaligned_be16(r->pkt + PKT_DATA_SIZE);
+
+		memcpy(d->cmd_ring.va + i * CMD_SLOT_SIZE, r->pkt, CMD_SLOT_SIZE);
+		list_move_tail(&r->node, &d->inflight);
+		r->sent = true;
+		d->slot_busy |= BIT(i);
+		bell |= DIV_ROUND_UP(PKT_DATA + len, 128) << (4 * i);
+	}
+	if (bell) {
+		wmb();
+		spurs_mbox(d, 0, bell);
+	}
+}
+
+/* inbound mailbox 0 while running: command slots the card has read */
+void spurs_cmd_ack(struct spurs_dev *d, u32 v)
+{
+	if (v & ~0xffu)
+		dev_warn(&d->pdev->dev, "bad command ack %08x\n", v);
+	d->slot_busy &= ~v;
+	spurs_dispatch(d);
+}
+
+static struct spurs_req *spurs_find(struct spurs_dev *d, u16 type, u16 sid, u16 rid)
+{
+	struct spurs_req *r;
+
+	list_for_each_entry(r, &d->inflight, node)
+		if (r->cmd_type == type && r->sid == sid && r->rid == rid)
+			return r;
+	return NULL;
+}
+
+/* inbound mailbox 1: response slots first..last (bits 7:0, 15:8), valid bit 16 */
+void spurs_responses(struct spurs_dev *d, u32 v)
+{
+	unsigned int first = v & 0xff, last = (v >> 8) & 0xff, i;
+
+	if ((v & 0xfffe0000) || !(v & RES_VALID) || first >= d->n_res || last >= d->n_res) {
+		dev_warn(&d->pdev->dev, "bad response range %08x\n", v);
+		spurs_mbox(d, 1, v);
+		return;
+	}
+	rmb();
+	for (i = first;; i = (i + 1) % d->n_res) {
+		if (get_unaligned_be16(d->res_ring.va + i * CMD_SLOT_SIZE) == CMD_TYPE_EMPTY) {
+			spurs_mbox(d, 1, v | MBOX_RETRY);
+			return;
+		}
+		if (i == last)
+			break;
+	}
+	for (i = first;; i = (i + 1) % d->n_res) {
+		u8 *slot = d->res_ring.va + i * CMD_SLOT_SIZE;
+		struct spurs_req *r = spurs_find(d, get_unaligned_be16(slot + PKT_CMD_TYPE),
+						 get_unaligned_be16(slot + PKT_SESSION),
+						 get_unaligned_be16(slot + PKT_REQUEST));
+
+		if (r) {
+			memcpy(r->res, slot, CMD_SLOT_SIZE);
+			spurs_req_finish(d, r, 0);
+		} else {
+			dev_dbg(&d->pdev->dev, "response without request: session %u, request %u\n",
+				get_unaligned_be16(slot + PKT_SESSION), get_unaligned_be16(slot + PKT_REQUEST));
+		}
+		spurs_res_empty(slot);
+		if (i == last)
+			break;
+	}
+	wmb();
+	udelay(20);
+	spurs_mbox(d, 1, v);
+	spurs_dispatch(d);
+}
+
+static void spurs_session_event(struct spurs_dev *d, bool all, u16 sid, u32 bits)
+{
+	struct spurs_session *s;
+
+	list_for_each_entry(s, &d->sessions, node) {
+		if (!all && s->sid != sid)
+			continue;
+		s->event_bits |= bits;
+		wake_up_interruptible(&s->event_wq);
+	}
+}
+
+/* inbound mailbox 2: bit n = event slot n */
+void spurs_events(struct spurs_dev *d, u32 v)
+{
+	unsigned int i;
+
+	rmb();
+	for (i = 0; i < 32; i++)
+		if ((v & BIT(i)) && (i >= d->n_events ||
+				     !get_unaligned_be32(d->events.va + i * EVENT_SLOT_SIZE))) {
+			spurs_mbox(d, 2, v | MBOX_RETRY);
+			return;
+		}
+
+	for (i = 0; i < d->n_events; i++) {
+		u8 *e = d->events.va + i * EVENT_SLOT_SIZE;
+		u32 type;
+
+		if (!(v & BIT(i)))
+			continue;
+		type = get_unaligned_be32(e);
+		switch (type) {
+		case EVT_BOOT_COMPLETE:
+			if (d->fw_state != SPURS_FW_INITTING)
+				break;
+			if (get_unaligned_be32(e + 8))
+				spurs_fatal(d, get_unaligned_be32(e + 8));
+			else
+				schedule_work(&d->boot_work);
+			break;
+		case EVT_BUSY:
+			d->busy = get_unaligned_be32(e + 8);
+			d->heartbeat_pending = false;
+			break;
+		case EVT_CLK_MODE:
+			d->clk_mode = e[8];
+			break;
+		case EVT_SESSION:
+			spurs_session_event(d, get_unaligned_be16(e + 8), get_unaligned_be16(e + 0xa),
+					    get_unaligned_be32(e + 0xc));
+			break;
+		case EVT_ALERT:
+			d->alert = get_unaligned_be32(e + 8);
+			if (d->alert & 3)
+				dev_warn(&d->pdev->dev, "%s%s alert\n", d->alert & 1 ? "thermal " : "",
+					 d->alert & 2 ? "power" : "");
+			break;
+		default:
+			dev_warn(&d->pdev->dev, "unknown event type %u\n", type);
+			break;
+		}
+		put_unaligned_be32(0, e);
+	}
+	wmb();
+	spurs_mbox(d, 2, v);
+}
+
+/* inbound mailbox 6: num << 16 | size of records {BE16 0x0fff length, text} */
+void spurs_trace(struct spurs_dev *d, u32 v)
+{
+	unsigned int num = v >> 16, off = 0, i;
+	const u8 *b = d->trace.va;
+
+	rmb();
+	for (i = 0; i < num; i++) {
+		unsigned int len;
+
+		if (off + 2 > TRACE_SIZE || !get_unaligned_be16(b + off)) {
+			spurs_mbox(d, 6, v | MBOX_RETRY);
+			return;
+		}
+		len = get_unaligned_be16(b + off) & 0x0fff;
+		if (off + 2 + len > TRACE_SIZE)
+			break;
+		dev_info(&d->pdev->dev, "trace: %.*s\n", len, b + off + 2);
+		off += 2 + len;
+	}
+	spurs_mbox(d, 6, v);
+}
+
+/* device stopped: fail everything queued or in flight; lock held */
+void spurs_fail_all(struct spurs_dev *d, int err)
+{
+	struct spurs_req *r, *n;
+
+	list_for_each_entry_safe(r, n, &d->queue, node)
+		spurs_req_finish(d, r, err);
+	list_for_each_entry_safe(r, n, &d->inflight, node)
+		spurs_req_finish(d, r, err);
+	d->slot_busy = 0;
+}
+
+static void spurs_pkt_header(struct spurs_req *r, u16 op, u16 len)
+{
+	put_unaligned_be16(r->cmd_type, r->pkt + PKT_CMD_TYPE);
+	put_unaligned_be16(r->sid, r->pkt + PKT_SESSION);
+	put_unaligned_be16(r->rid, r->pkt + PKT_REQUEST);
+	put_unaligned_be16(op, r->pkt + PKT_OP);
+	put_unaligned_be16(len, r->pkt + PKT_DATA_SIZE);
+}
+
+/* wait for a submitted request; on a signal it stays owned by the device */
+static int spurs_req_wait(struct spurs_dev *d, struct spurs_req *r, long timeout)
+{
+	long t = timeout ? wait_for_completion_interruptible_timeout(&r->done, timeout)
+			 : wait_for_completion_interruptible(&r->done);
+
+	if (t > 0 || (!timeout && !t))
+		return 0;
+	mutex_lock(&d->lock);
+	if (completion_done(&r->done)) {
+		mutex_unlock(&d->lock);
+		return 0;
+	}
+	if (!r->sent) {
+		list_del_init(&r->node);
+		spurs_req_free(d, r);
+	} else {
+		r->abandoned = true;
+	}
+	mutex_unlock(&d->lock);
+	return t ? (int)t : -ETIMEDOUT;
+}
+
+int spurs_sys_cmd(struct spurs_dev *d, u16 op, const void *data, u16 len, u16 *status)
+{
+	struct spurs_req *r;
+	int ret;
+
+	if (len > SPURS_CMD_DATA_SIZE)
+		return -EINVAL;
+	r = spurs_req_alloc();
+	if (!r)
+		return -ENOMEM;
+	mutex_lock(&d->lock);
+	if (d->fw_state != SPURS_FW_RUNNING) {
+		mutex_unlock(&d->lock);
+		kfree(r);
+		return -ENODEV;
+	}
+	r->cmd_type = CMD_TYPE_SYSTEM;
+	r->sid = 0;
+	r->rid = d->sys_rid++;
+	spurs_pkt_header(r, op, len);
+	if (len)
+		memcpy(r->pkt + PKT_DATA, data, len);
+	list_add_tail(&r->node, &d->queue);
+	spurs_dispatch(d);
+	mutex_unlock(&d->lock);
+
+	ret = spurs_req_wait(d, r, SYS_CMD_TIMEOUT);
+	if (ret)
+		return ret;
+	ret = r->result;
+	if (!ret && status)
+		*status = get_unaligned_be16(r->res + PKT_STATUS);
+	mutex_lock(&d->lock);
+	spurs_req_free(d, r);
+	mutex_unlock(&d->lock);
+	return ret;
+}
+
+/* request for a user command; lock held */
+static int spurs_user_req(struct spurs_session *s, struct spurs_req *r, struct spurs_cmd *c)
+{
+	struct spurs_dev *d = s->dev;
+
+	if (d->fw_state != SPURS_FW_RUNNING)
+		return -ENODEV;
+	if (s->reject)
+		return -EIO;
+	r->session = s;
+	r->cmd_type = CMD_TYPE_USER;
+	r->sid = s->sid;
+	r->rid = s->next_rid++;
+	spurs_pkt_header(r, c->op, c->len);
+	memcpy(r->pkt + PKT_SDATA, c->sdata, sizeof(c->sdata));
+	memcpy(r->pkt + PKT_DATA, c->data, c->len);
+	return 0;
+}
+
+static int spurs_user_check(struct spurs_cmd *c)
+{
+	/* session delete is the driver's; DATA_TRANSFER (0x0e) needs SPURS_IOC_XFER */
+	if (c->len > SPURS_CMD_DATA_SIZE || c->op == SP3_CC_SESSION_DELETE || c->op == 0x0e)
+		return -EINVAL;
+	return 0;
+}
+
+/* reply into the user's command buffer */
+static void spurs_user_reply(struct spurs_session *s, struct spurs_req *r, struct spurs_cmd *c)
+{
+	u16 len = min_t(u16, get_unaligned_be16(r->res + PKT_DATA_SIZE), SPURS_CMD_DATA_SIZE);
+
+	c->status = get_unaligned_be16(r->res + PKT_STATUS);
+	c->spd_status = get_unaligned_be16(r->res + PKT_SPD_STATUS);
+	if (READ_ONCE(s->event_bits))
+		c->spd_status |= SPD_STATUS_EVENT_INFO;
+	c->len = len;
+	memcpy(c->sdata, r->res + PKT_SDATA, sizeof(c->sdata));
+	memcpy(c->data, r->res + PKT_DATA, len);
+}
+
+static int spurs_user_run(struct spurs_session *s, struct spurs_req *r, struct spurs_cmd *c)
+{
+	struct spurs_dev *d = s->dev;
+	int ret;
+
+	ret = spurs_req_wait(d, r, 0);
+	if (ret)
+		return ret;
+	ret = r->result;
+	if (!ret)
+		spurs_user_reply(s, r, c);
+	mutex_lock(&d->lock);
+	spurs_req_free(d, r);
+	mutex_unlock(&d->lock);
+	return ret;
+}
+
+int spurs_user_cmd(struct spurs_session *s, struct spurs_cmd *c)
+{
+	struct spurs_dev *d = s->dev;
+	struct spurs_req *r;
+	int ret = spurs_user_check(c);
+
+	if (ret)
+		return ret;
+	r = spurs_req_alloc();
+	if (!r)
+		return -ENOMEM;
+	mutex_lock(&d->lock);
+	ret = spurs_user_req(s, r, c);
+	if (ret) {
+		mutex_unlock(&d->lock);
+		kfree(r);
+		return ret;
+	}
+	list_add_tail(&r->node, &d->queue);
+	spurs_dispatch(d);
+	mutex_unlock(&d->lock);
+	return spurs_user_run(s, r, c);
+}
+
+/* pin and map the user buffer, write the tag's page list (BE64 per 4 KB page) */
+static int spurs_xfer_map(struct spurs_dev *d, struct spurs_req *r, u64 addr, u32 size)
+{
+	unsigned long first = addr & PAGE_MASK;
+	unsigned int off = offset_in_page(addr), n = 0;
+	struct scatterlist *sg;
+	__be64 *pl;
+	int ret, i;
+
+	r->npages = DIV_ROUND_UP(off + size, PAGE_SIZE);
+	r->pages = kvmalloc_array(r->npages, sizeof(*r->pages), GFP_KERNEL);
+	if (!r->pages)
+		return -ENOMEM;
+	ret = pin_user_pages_fast(first, r->npages, r->dir == DMA_FROM_DEVICE ? FOLL_WRITE : 0,
+				  r->pages);
+	if (ret != r->npages) {
+		if (ret > 0)
+			unpin_user_pages(r->pages, ret);
+		kvfree(r->pages);
+		r->pages = NULL;
+		return ret < 0 ? ret : -EFAULT;
+	}
+	ret = sg_alloc_table_from_pages(&r->sgt, r->pages, r->npages, off, size, GFP_KERNEL);
+	if (ret)
+		return ret;
+	ret = dma_map_sgtable(&d->pdev->dev, &r->sgt, r->dir, 0);
+	if (ret)
+		return ret;
+	r->mapped = true;
+
+	pl = d->pl_pool.va + r->tag * d->pl_stride;
+	for_each_sgtable_dma_sg(&r->sgt, sg, i) {
+		u64 a = sg_dma_address(sg), end = a + sg_dma_len(sg);
+
+		for (a &= ~(CARD_PAGE - 1); a < end; a += CARD_PAGE) {
+			if (n == d->max_pages)
+				return -E2BIG;
+			pl[n++] = cpu_to_be64(a);
+		}
+	}
+	wmb();
+	put_unaligned_be16(SLC_TAG_UPDATE | SLC_TAG_REFERENCE |
+			   (r->dir == DMA_TO_DEVICE ? SLC_TAG_TO_CARD : 0) | r->tag,
+			   r->pkt + PKT_SL_CACHE_CTRL);
+	put_unaligned_be16(n, r->pkt + PKT_SL_LENGTH);
+	put_unaligned_be64(addr, r->pkt + PKT_BUFFER_UVA);
+	put_unaligned_be64(addr & ~(CARD_PAGE - 1), r->pkt + PKT_SL_UVA_BASE);
+	put_unaligned_be32(size, r->pkt + PKT_BUFFER_SIZE);
+	return 0;
+}
+
+int spurs_user_xfer(struct spurs_session *s, struct spurs_xfer *x)
+{
+	struct spurs_dev *d = s->dev;
+	struct spurs_req *r;
+	int ret = spurs_user_check(&x->cmd);
+
+	if (ret)
+		return ret;
+	if ((x->addr & 0x7f) || !x->size || (x->size & 0x7f) || x->size > d->max_transfer ||
+	    x->dir > SPURS_XFER_TO_CARD)
+		return -EINVAL;
+	r = spurs_req_alloc();
+	if (!r)
+		return -ENOMEM;
+	r->dir = x->dir == SPURS_XFER_TO_CARD ? DMA_TO_DEVICE : DMA_FROM_DEVICE;
+
+	/* a free page-list tag */
+	mutex_lock(&d->lock);
+	while ((r->tag = find_first_zero_bit(d->tag_used, d->n_tags)) >= d->n_tags) {
+		mutex_unlock(&d->lock);
+		ret = wait_event_interruptible(d->tag_wq,
+			find_first_zero_bit(d->tag_used, d->n_tags) < d->n_tags ||
+			READ_ONCE(d->fw_state) != SPURS_FW_RUNNING);
+		mutex_lock(&d->lock);
+		if (ret || d->fw_state != SPURS_FW_RUNNING) {
+			mutex_unlock(&d->lock);
+			kfree(r);
+			return ret ?: -ENODEV;
+		}
+	}
+	set_bit(r->tag, d->tag_used);
+	ret = spurs_user_req(s, r, &x->cmd);
+	mutex_unlock(&d->lock);
+	if (!ret)
+		ret = spurs_xfer_map(d, r, x->addr, x->size);
+	mutex_lock(&d->lock);
+	if (!ret && d->fw_state != SPURS_FW_RUNNING)
+		ret = -ENODEV;
+	if (ret) {
+		spurs_req_free(d, r);
+		mutex_unlock(&d->lock);
+		return ret;
+	}
+	list_add_tail(&r->node, &d->queue);
+	spurs_dispatch(d);
+	mutex_unlock(&d->lock);
+	return spurs_user_run(s, r, &x->cmd);
+}
+
+struct spurs_session *spurs_session_open(struct spurs_dev *d)
+{
+	struct spurs_session *s = kzalloc(sizeof(*s), GFP_KERNEL);
+	int sid;
+
+	if (!s)
+		return ERR_PTR(-ENOMEM);
+	sid = ida_alloc_max(&d->sid_ida, SPURS_SESSIONS - 1, GFP_KERNEL);
+	if (sid < 0) {
+		kfree(s);
+		return ERR_PTR(sid);
+	}
+	s->dev = d;
+	s->sid = sid;
+	init_waitqueue_head(&s->event_wq);
+	mutex_lock(&d->lock);
+	list_add_tail(&s->node, &d->sessions);
+	mutex_unlock(&d->lock);
+	return s;
+}
+
+void spurs_session_close(struct spurs_session *s)
+{
+	struct spurs_dev *d = s->dev;
+	struct spurs_req *r, *n;
+	__be16 sid = cpu_to_be16(s->sid);
+	u16 status;
+
+	/* the runtime drops the session's objects; answers to open requests may follow */
+	if (READ_ONCE(d->fw_state) == SPURS_FW_RUNNING)
+		spurs_sys_cmd(d, SP3_CC_SESSION_DELETE, &sid, sizeof(sid), &status);
+
+	mutex_lock(&d->lock);
+	list_for_each_entry_safe(r, n, &d->queue, node)
+		if (r->session == s) {
+			list_del_init(&r->node);
+			spurs_req_free(d, r);
+		}
+	list_for_each_entry(r, &d->inflight, node)
+		if (r->session == s) {
+			r->session = NULL;
+			r->abandoned = true;
+		}
+	list_del(&s->node);
+	mutex_unlock(&d->lock);
+	ida_free(&d->sid_ida, s->sid);
+	kfree(s);
+}
+
+int spurs_wait_event(struct spurs_session *s, struct spurs_wait_event *w)
+{
+	struct spurs_dev *d = s->dev;
+	long t;
+
+	if (!w->mask)
+		return -EINVAL;
+	w->bits = 0;
+	if (w->timeout_ms) {
+		long j = w->timeout_ms < 0 ? MAX_SCHEDULE_TIMEOUT : msecs_to_jiffies(w->timeout_ms);
+
+		t = wait_event_interruptible_timeout(s->event_wq,
+			(READ_ONCE(s->event_bits) & w->mask) || READ_ONCE(s->reject), j);
+		if (t < 0)
+			return t;
+	}
+	mutex_lock(&d->lock);
+	w->bits = s->event_bits & w->mask;
+	s->event_bits &= ~w->mask;
+	mutex_unlock(&d->lock);
+	if (w->bits)
+		return 0;
+	return s->reject ? -EIO : -ETIMEDOUT;
+}
