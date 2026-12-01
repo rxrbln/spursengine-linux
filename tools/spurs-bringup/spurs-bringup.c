@@ -13,29 +13,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <linux/spurs.h>
-
-/* SP3 opcodes and attributes (docs/runtime.md) */
-enum {
-	SP3_SESSION_CONNECT = 0x00, SP3_VERSION = 0x07, SP3_OBJECT_DELETE = 0x0b,
-	SP3_DATA_TRANSFER_R = 0x0f, SP3_MEMORY_CREATE = 0x10, SP3_MEMORY_MAP = 0x15,
-	SP3_MEMORY_UNMAP = 0x16, SP3_THREAD_CREATE = 0x20, SP3_THREAD_DELETE = 0x23,
-	SP3_THREAD_RESUME = 0x24,
-};
-#define ATTR_R		8
-#define ATTR_W		4
-#define ATTR_X		2
-#define HOST(a)		(a)
-#define SPE_MAPPED(a)	((a) << 12)
-#define MAP_READ	0x10
-#define MAP_WRITE	0x20
-#define RESUME_BLOCKING	1
+#include "spurs.h"
 
 static const char *dev_path = "/dev/spurs0";
-static int fd = -1;
+static struct spurs *sp;
 
 static void die(const char *what)
 {
@@ -43,50 +26,18 @@ static void die(const char *what)
 	exit(1);
 }
 
-static uint32_t rd32(const uint8_t *p)
+static void check(const char *what, int ret)
 {
-	return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3];
-}
-
-static void wr32(uint8_t *p, uint32_t v)
-{
-	p[0] = v >> 24;
-	p[1] = v >> 16;
-	p[2] = v >> 8;
-	p[3] = v;
-}
-
-/* SP3 command with payload words; returns the SP3 status, reply in c */
-static int sp3(struct spurs_cmd *c, uint16_t op, const uint32_t *w, unsigned int nw, uint16_t len)
-{
-	unsigned int i;
-
-	memset(c, 0, sizeof(*c));
-	c->op = op;
-	c->len = len;
-	for (i = 0; i < nw; i++)
-		wr32(c->data + 4 * i, w[i]);
-	if (ioctl(fd, SPURS_IOC_CMD, c))
-		die("SPURS_IOC_CMD");
-	if (c->status)
-		fprintf(stderr, "op %#x: SP3 status %#x, driver status %#x\n", op, c->status, c->spd_status);
-	return c->status;
-}
-
-static int sp3_word(uint16_t op, const uint32_t *w, unsigned int nw, uint16_t len, uint32_t *out)
-{
-	struct spurs_cmd c;
-	int st = sp3(&c, op, w, nw, len);
-
-	if (!st && out)
-		*out = rd32(c.data);
-	return st;
+	if (ret) {
+		fprintf(stderr, "%s: %s (%d)\n", what, spurs_strerror(ret), ret);
+		exit(1);
+	}
 }
 
 static void open_dev(void)
 {
-	fd = open(dev_path, O_RDWR);
-	if (fd < 0)
+	sp = spurs_open_path(dev_path);
+	if (!sp)
 		die(dev_path);
 }
 
@@ -156,8 +107,7 @@ static int cmd_info(void)
 	struct spurs_info i;
 
 	open_dev();
-	if (ioctl(fd, SPURS_IOC_INFO, &i))
-		die("SPURS_IOC_INFO");
+	check("info", spurs_info(sp, &i));
 	printf("PCI id          %04x:%04x subsystem %04x:%04x revision %u\n", i.vendor, i.device,
 	       i.subsys_vendor, i.subsys_device, i.revision);
 	printf("SY_REVISION     %08x: %u SPEs, x%u PCIe lanes, SCP %s, memory %s\n", i.sy_revision,
@@ -174,44 +124,33 @@ static int cmd_info(void)
 
 static int cmd_boot(int force)
 {
-	struct spurs_boot b = { .flags = force ? SPURS_BOOT_FORCE : 0 };
 	struct spurs_state st;
+	uint32_t status[2];
 	int ret;
 
 	open_dev();
-	ret = ioctl(fd, SPURS_IOC_BOOT, &b);
-	printf("boot %s, boot status %08x %08x\n", ret ? strerror(errno) : "ok", b.status[0], b.status[1]);
-	if (!ioctl(fd, SPURS_IOC_STATE, &st))
+	ret = spurs_boot(sp, force ? SPURS_BOOT_FORCE : 0, status);
+	printf("boot %s, boot status %08x %08x\n", spurs_strerror(ret), status[0], status[1]);
+	if (!spurs_state(sp, &st))
 		printf("state %u, clock divisor %u, alert %#x\n", st.fw_state, st.clk_mode, st.alert);
 	return ret ? 1 : 0;
 }
 
-static void session_connect(void)
+static void print_version(const char *what, const uint32_t *v)
 {
-	struct spurs_cmd c;
-	const uint32_t z = 0;
-
-	if (sp3(&c, SP3_SESSION_CONNECT, &z, 1, 4))
-		exit(1);
-	printf("session connected: product %u.%u.%u build %u, command interface %u.%u\n",
-	       rd32(c.data), rd32(c.data + 4), rd32(c.data + 8), rd32(c.data + 12),
-	       rd32(c.data + 16), rd32(c.data + 20));
+	printf("%s: product %u.%u.%u build %u, command interface %u.%u\n", what, v[0], v[1], v[2],
+	       v[3], v[4], v[5]);
 }
 
 static int cmd_version(void)
 {
-	struct spurs_cmd c;
-	const uint32_t z = 0;
-	uint32_t sid;
+	uint32_t v[6];
 
 	open_dev();
-	if (!ioctl(fd, SPURS_IOC_SESSION_ID, &sid))
-		printf("session id %u\n", sid);
-	session_connect();
-	if (sp3(&c, SP3_VERSION, &z, 1, 4))
-		return 1;
-	printf("version: product %u.%u.%u build %u, command interface %u.%u\n", rd32(c.data),
-	       rd32(c.data + 4), rd32(c.data + 8), rd32(c.data + 12), rd32(c.data + 16), rd32(c.data + 20));
+	check("session connect", spurs_connect(sp, v));
+	print_version("session connected", v);
+	check("version", spurs_version(sp, v));
+	print_version("version", v);
 	return 0;
 }
 
@@ -225,125 +164,44 @@ static void *aligned(size_t size)
 	return p;
 }
 
-/* memory object of size bytes, mapped for the SPEs; returns its name, *ea the EA */
-static uint32_t mem_create(uint32_t attr, uint32_t size, uint32_t map_flags, uint32_t *ea)
-{
-	uint32_t w[6] = { attr, 0, 0, size, 0 }, name;
-
-	if (sp3_word(SP3_MEMORY_CREATE, w, 5, 0x14, &name))
-		exit(1);
-	w[0] = name;
-	w[1] = 0;		/* offset */
-	w[2] = size;
-	w[3] = 0;		/* address */
-	w[4] = 0;		/* alignment */
-	w[5] = map_flags;
-	if (sp3_word(SP3_MEMORY_MAP, w, 6, 0x18, ea))
-		exit(1);
-	return name;
-}
-
-static void transfer(uint32_t name, void *buf, uint32_t size, int to_card)
-{
-	struct spurs_xfer x;
-	const uint32_t w[9] = { to_card ? 1 : 2, name, 0, 0, 0, 0, size, 0, 0 };
-	unsigned int i;
-
-	memset(&x, 0, sizeof(x));
-	x.addr = (uintptr_t)buf;
-	x.size = size;
-	x.dir = to_card ? SPURS_XFER_TO_CARD : SPURS_XFER_FROM_CARD;
-	x.cmd.op = SP3_DATA_TRANSFER_R;
-	x.cmd.len = 0x24;
-	for (i = 0; i < 9; i++)
-		wr32(x.cmd.data + 4 * i, w[i]);
-	if (ioctl(fd, SPURS_IOC_XFER, &x))
-		die("SPURS_IOC_XFER");
-	if (x.cmd.status) {
-		fprintf(stderr, "transfer: SP3 status %#x, driver status %#x\n", x.cmd.status, x.cmd.spd_status);
-		exit(1);
-	}
-}
-
 static int cmd_hello(const char *elf)
 {
-	uint32_t elf_name, elf_ea, res_name, res_ea, thread, w[8];
-	uint32_t size, res_size = 4096;
-	struct spurs_cmd c;
-	uint8_t *img, *res;
-	struct stat sb;
-	int ef;
-
-	ef = open(elf, O_RDONLY);
-	if (ef < 0 || fstat(ef, &sb))
-		die(elf);
-	size = (sb.st_size + 127) & ~127u;
-	img = aligned(size);
-	if (read(ef, img, sb.st_size) != sb.st_size)
-		die(elf);
-	close(ef);
-	if (memcmp(img, "\177ELF", 4) || img[18] != 0 || img[19] != 23) {
-		fprintf(stderr, "%s: not an SPU ELF\n", elf);
-		return 1;
-	}
+	uint32_t res_name, res_ea, thread, res_size = 4096;
+	struct spurs_program prog;
+	struct spurs_stop st;
+	uint8_t data[0x30];
+	uint8_t *res;
+	int ret;
 
 	open_dev();
-	session_connect();
-	/* HOST_EXECUTABLE: needed to delete the objects again */
-	elf_name = mem_create(HOST(ATTR_W | ATTR_X) | SPE_MAPPED(ATTR_R), size, MAP_READ, &elf_ea);
-	res_name = mem_create(HOST(ATTR_R | ATTR_X) | SPE_MAPPED(ATTR_R | ATTR_W), res_size,
-			      MAP_READ | MAP_WRITE, &res_ea);
-	printf("image %u bytes at EA %#x, result buffer at EA %#x\n", size, elf_ea, res_ea);
-	transfer(elf_name, img, size, 1);
+	check("session connect", spurs_connect(sp, NULL));
+	check(elf, spurs_program_load_file(sp, elf, &prog));
+	/* HOST_EXECUTABLE: needed to delete the object again */
+	check("memory create", spurs_mem_create(sp, SP3_HOST(SP3_R | SP3_X) | SP3_SPE_MAPPED(SP3_R | SP3_W),
+						res_size, 0, &res_name));
+	check("memory map", spurs_mem_map(sp, res_name, 0, res_size, SP3_MAP_READ | SP3_MAP_WRITE, &res_ea));
+	printf("image %u bytes at EA %#x, result buffer at EA %#x\n", prog.size, prog.ea, res_ea);
 
-	/* thread: host read / write / execute, default loader, data {EA, size, 0} */
-	memset(&c, 0, sizeof(c));
-	c.op = SP3_THREAD_CREATE;
-	c.len = 0xa0;
-	wr32(c.data, HOST(ATTR_R | ATTR_W | ATTR_X));
-	wr32(c.data + 0x1c, 12);
-	wr32(c.data + 0x20, elf_ea);
-	wr32(c.data + 0x24, size);
-	if (ioctl(fd, SPURS_IOC_CMD, &c))
-		die("thread create");
-	if (c.status) {
-		fprintf(stderr, "thread create: SP3 status %#x\n", c.status);
-		return 1;
-	}
-	thread = rd32(c.data);
-
+	check("thread create", spurs_thread_create(sp, SP3_HOST(SP3_R | SP3_W | SP3_X), prog.ea, prog.size,
+						   0, &thread));
 	/* run until it stops; r3 = { result EA (64 bit), size } */
-	memset(&c, 0, sizeof(c));
-	c.op = SP3_THREAD_RESUME;
-	c.len = 0x20 + 0x30;
-	wr32(c.data, thread);
-	wr32(c.data + 4, RESUME_BLOCKING);
-	wr32(c.data + 8, 0xffffffff);
-	wr32(c.data + 0x1c, 0x30);
-	wr32(c.data + 0x24, res_ea);
-	wr32(c.data + 0x28, res_size);
-	if (ioctl(fd, SPURS_IOC_CMD, &c))
-		die("thread resume");
-	printf("thread stopped: SP3 status %#x, reason %u, spu_status %08x (stop code %#x), npc %#x\n",
-	       c.status, rd32(c.data + 0x18), rd32(c.data + 0x10), rd32(c.data + 0x10) >> 16,
-	       rd32(c.data + 0x14));
+	memset(data, 0, sizeof(data));
+	spurs_put_be32(data + 4, res_ea);
+	spurs_put_be32(data + 8, res_size);
+	ret = spurs_thread_resume(sp, thread, 1, data, sizeof(data), &st);
+	printf("thread stopped: %s, reason %u, spu_status %08x (stop code %#x), npc %#x\n",
+	       spurs_strerror(ret), st.reason, st.spu_status, st.spu_status >> 16, st.npc);
 
 	res = aligned(res_size);
-	transfer(res_name, res, res_size, 0);
-	printf("result: \"%.64s\", words %08x %08x %08x %08x\n", res, rd32(res + 64), rd32(res + 68),
-	       rd32(res + 72), rd32(res + 76));
+	check("read result", spurs_read(sp, res_name, 0, res, res_size));
+	printf("result: \"%.64s\", words %08x %08x %08x %08x\n", res, spurs_be32(res + 64),
+	       spurs_be32(res + 68), spurs_be32(res + 72), spurs_be32(res + 76));
 
-	w[0] = thread;
-	sp3_word(SP3_THREAD_DELETE, w, 1, 4, NULL);
-	w[0] = elf_ea;
-	w[1] = 0;
-	sp3_word(SP3_MEMORY_UNMAP, w, 2, 8, NULL);
-	w[0] = res_ea;
-	sp3_word(SP3_MEMORY_UNMAP, w, 2, 8, NULL);
-	w[0] = elf_name;
-	sp3_word(SP3_OBJECT_DELETE, w, 1, 4, NULL);
-	w[0] = res_name;
-	sp3_word(SP3_OBJECT_DELETE, w, 1, 4, NULL);
+	spurs_thread_delete(sp, thread);
+	spurs_mem_unmap(sp, res_ea);
+	spurs_object_delete(sp, res_name);
+	spurs_program_unload(sp, &prog);
+	spurs_close(sp);
 	return memcmp(res, "hello from the SpursEngine", 26) != 0;
 }
 

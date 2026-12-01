@@ -11,8 +11,14 @@ SPUFLAGS := -O2 -Wall -ffreestanding -nostdlib -nostartfiles
 
 all: spurs-bringup hello.elf
 
-spurs-bringup: spurs-bringup.c ../../include/uapi/linux/spurs.h
-	$(CC) $(CFLAGS) -Wall -Wextra -I../../include/uapi -o $@ spurs-bringup.c
+LIB	:= ../../lib
+
+spurs-bringup: spurs-bringup.c $(LIB)/libspurs.a
+	$(CC) $(CFLAGS) -Wall -Wextra -I$(LIB)/include -I../../include/uapi -o $@ spurs-bringup.c \
+		$(LIB)/libspurs.a -ldl
+
+$(LIB)/libspurs.a: FORCE
+	$(MAKE) -C $(LIB) CC="$(CC)" libspurs.a
 
 hello.elf: spu/spu_start.S spu/hello.c spu/spu.ld
 	$(SPU)gcc $(SPUFLAGS) -T spu/spu.ld -o $@ spu/spu_start.S spu/hello.c
@@ -27,4 +33,4 @@ test: hello.elf test/hello_emu.cpp
 clean:
 	rm -f spurs-bringup hello.elf test/hello_emu
 
-.PHONY: all clean test
+.PHONY: all clean test FORCE

@@ -10,3 +10,7 @@ Module.symvers
 *.elf
 *.bin
 /tools/spurs-bringup/spurs-bringup
+*.a
+*.so
+/tools/spurs-bringup/test/hello_emu
+/tmp/
