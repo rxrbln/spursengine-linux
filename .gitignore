@@ -15,3 +15,4 @@ Module.symvers
 /tools/spurs-bringup/test/hello_emu
 /tmp/
 /tools/spurs-vdec-test/spurs-vdec-test
+/va/test/va-image-test

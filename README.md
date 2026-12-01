@@ -17,6 +17,7 @@ repository (`docs/hardware.md`, `boot.md`, `host-protocol.md`, `runtime.md`,
 | `include/uapi/linux/spurs.h` | user interface: ioctls, command and transfer buffers |
 | `lib/` | libspurs: SP3 runtime access and hardware video decoding (`spurs.h`, `spurs_vdec.h`) |
 | `spu/` | SPU programs for the card runtime: `vdec/vdec.elf`, the decoder control program |
+| `va/` | VA-API driver `spurs_drv_video.so` (MPEG-2, H.264 decoding through libspurs) |
 | `sim/` | card simulator for testing without hardware (`SPURS_SIM=.../libspurs-sim.so`) |
 | `tools/spurs-bringup/` | card bring-up and test tool, with a minimal SPU test program |
 | `tools/spurs-vdec-test/` | decodes a stream on the card and compares every picture with libavcodec |
@@ -78,7 +79,30 @@ Order for a first card: `info` (answers MSI and BAR size), `boot`,
   picture from the decoder's tiled frame memory into an NV12 output slot
   and hands it to the host.
 
-## Testing without a card
+## VA-API driver
+
+`va/` (`make -C va`, `LIBVA_DRIVER_NAME=spurs LIBVA_DRIVERS_PATH=<repo>/va`):
+MPEG-2 Simple / Main and H.264 Constrained Baseline / Main / High, VLD, up
+to 1920x1088, for the decoder units the card has. The hardware decoders
+parse the bitstream themselves, so each VA picture (field) is turned back
+into an access unit: H.264 SPS / PPS and MPEG-2 sequence / picture / quant
+matrix headers are rebuilt from the VA-API parameters in front of the
+slices. Its PTS tags the render target; a thread per context copies the
+decoded pictures (display order) into the surfaces their PTS names.
+Surfaces are NV12 in host memory (memfd), `vaDeriveImage` maps them,
+`vaExportSurfaceHandle` exports them as DMABuf through `/dev/udmabuf`.
+
+The decoder holds pictures back (reordering, the end of a stream): when a
+surface is waited for and nothing is submitted or decoded for 200 ms, the
+decoder is flushed and later fed the access units since the I picture
+before the last again, so the stream continues without losing references
+or pictures. The H.264 VUI gives the reorder depth seen so far, renewed
+with each new sequence and such a restart.
+
+`make -C va check` decodes MPEG-2 and H.264 streams with FFmpeg through the
+driver and the card simulator (Xvfb for the VA display) and compares every
+picture with libavcodec.
+
 
 `SPURS_SIM=$PWD/sim/libspurs-sim.so` makes libspurs use the simulator:
 the driver interface, the SP3 runtime ops (host and SPU side), SPU threads
