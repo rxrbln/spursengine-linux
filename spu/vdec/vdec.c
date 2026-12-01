@@ -310,7 +310,7 @@ static void feed(void)
 }
 
 /* tiled frame memory: 1 KB tiles of 32 columns x 16 field lines x 2 fields */
-static uint32_t tiles_r = 0xffffffff, tiles_t0;
+static uint32_t tiles_r = 0xffffffff;
 
 static void load_tiles(uint32_t r, uint32_t t0, uint32_t t1)
 {
@@ -325,26 +325,43 @@ static void load_tiles(uint32_t r, uint32_t t0, uint32_t t1)
 	}
 	dma_wait(TAG_TILES);
 	tiles_r = r;
-	tiles_t0 = t0;
 }
 
-/* one surface row (field line g, parity f) from column x0, w bytes */
-static void extract(uint8_t *dst, uint32_t x0, uint32_t w, uint32_t g, uint32_t f)
+/*
+ * One surface row (field line g, parity f) from column x0, w bytes: the 8-byte
+ * pieces of the loaded tiles (unit 2c+f, line g & 15, units swapped in odd tile
+ * rows) form a linear row of whole tiles, shifted to x0 on the way out.
+ */
+static vec_uchar16 lrow[2 * MAX_TILES + 2];
+
+static void extract(uint8_t *dst, uint32_t x0, uint32_t w, uint32_t g, uint32_t f, uint32_t ntiles)
 {
-	uint32_t line = (g & 15) * 8, swap = (g >> 4) & 1 ? 0x200 : 0;
-	uint32_t x = x0, end = x0 + w;
+	static const vec_uchar16 pick[2][2] = {
+		{ { 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23 },
+		  { 0, 1, 2, 3, 4, 5, 6, 7, 24, 25, 26, 27, 28, 29, 30, 31 } },
+		{ { 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23 },
+		  { 8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31 } },
+	};
+	uint32_t line = (g & 15) * 8, swap = (g >> 4) & 1 ? 0x200 : 0, off[4], c, t, q, sh, nq;
+	vec_uchar16 *out = (vec_uchar16 *)dst, rot;
+	const vec_uchar16 pat = pick[(g & 1)][(g & 1)];
+	const vec_ushort8 bytes = { 0x0001, 0x0203, 0x0405, 0x0607, 0x0809, 0x0a0b, 0x0c0d, 0x0e0f };
 
-	while (x < end) {
-		uint32_t n = 8 - (x & 7);
-		const uint8_t *s = tbuf + 1024 * ((x >> 5) - tiles_t0) +
-				   (((2 * ((x >> 3) & 3) + f) * 128 + line + (x & 7)) ^ swap);
+	for (c = 0; c < 4; c++)
+		off[c] = (((2 * c + f) * 128 + line) ^ swap) & ~15u;
+	for (t = 0; t < ntiles; t++) {
+		const uint8_t *tb = tbuf + 1024 * t;
 
-		if (n > end - x)
-			n = end - x;
-		x += n;
-		while (n--)
-			*dst++ = *s++;
+		lrow[2 * t] = spu_shuffle(*(const vec_uchar16 *)(tb + off[0]), *(const vec_uchar16 *)(tb + off[1]), pat);
+		lrow[2 * t + 1] = spu_shuffle(*(const vec_uchar16 *)(tb + off[2]),
+					      *(const vec_uchar16 *)(tb + off[3]), pat);
 	}
+	sh = x0 & 31;
+	nq = (w + 15) >> 4;
+	/* bytes 0..15 + sh: no byte add on the SPU, halfwords never carry here */
+	rot = (vec_uchar16)spu_add(bytes, spu_splats((unsigned short)((sh & 15) * 0x0101)));
+	for (q = 0; q < nq; q++)
+		out[q] = spu_shuffle(lrow[q + (sh >> 4)], lrow[q + (sh >> 4) + 1], rot);
 }
 
 enum { ROWS_MPEG2, ROWS_H264_LUMA, ROWS_H264_CHROMA };
@@ -390,7 +407,7 @@ static void convert(const struct plane *p)
 		if (g >> 4 != tiles_r)
 			load_tiles(g >> 4, t0, t1);
 		dma_wait(TAG_ROW + b);
-		extract(rbuf[b], p->x0, p->width, g, f);
+		extract(rbuf[b], p->x0, p->width, g, f, t1 - t0 + 1);
 		dma(rbuf[b], p->ea + y * p->pitch, size, TAG_ROW + b, 1);
 		b ^= 1;
 	}
