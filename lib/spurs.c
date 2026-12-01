@@ -5,6 +5,7 @@
  * Copyright © 2026, René Rebe <rene@exactco.de>
  */
 #include <dlfcn.h>
+#include <pthread.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -22,6 +23,8 @@ struct spurs {
 	const struct spurs_transport *t;
 	void *ctx;
 	uint32_t max_transfer;
+	pthread_mutex_t lock;
+	int connected;
 };
 
 static int dev_ioctl(void *ctx, unsigned long req, void *arg)
@@ -44,6 +47,7 @@ struct spurs *spurs_open_transport(const struct spurs_transport *t, void *ctx)
 		return NULL;
 	s->t = t;
 	s->ctx = ctx;
+	pthread_mutex_init(&s->lock, NULL);
 	return s;
 }
 
@@ -99,6 +103,7 @@ void spurs_close(struct spurs *s)
 		return;
 	if (s->t->close)
 		s->t->close(s->ctx);
+	pthread_mutex_destroy(&s->lock);
 	free(s);
 }
 
@@ -206,6 +211,19 @@ int spurs_connect(struct spurs *s, uint32_t version[6])
 int spurs_version(struct spurs *s, uint32_t version[6])
 {
 	return cmd_version_words(s, SP3_VERSION, version);
+}
+
+int spurs_connect_once(struct spurs *s)
+{
+	int ret = 0;
+
+	pthread_mutex_lock(&s->lock);
+	if (!s->connected)
+		ret = spurs_connect(s, NULL);
+	if (!ret)
+		s->connected = 1;
+	pthread_mutex_unlock(&s->lock);
+	return ret;
 }
 
 int spurs_reserve(struct spurs *s, uint32_t priority, uint32_t timeout_ms, uint32_t spe_num,

@@ -91,6 +91,8 @@ int spurs_cmd(struct spurs *s, struct spurs_cmd *c);
 /* sessions and objects */
 int spurs_connect(struct spurs *s, uint32_t version[6]);
 int spurs_version(struct spurs *s, uint32_t version[6]);
+/* SESSION_CONNECT unless this handle has connected already */
+int spurs_connect_once(struct spurs *s);
 int spurs_reserve(struct spurs *s, uint32_t priority, uint32_t timeout_ms, uint32_t spe_num,
 		  uint32_t hw_ip);
 int spurs_object_acquire(struct spurs *s, uint32_t name, uint32_t *name2);
