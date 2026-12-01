@@ -103,6 +103,14 @@ with each new sequence and such a restart.
 driver and the card simulator (Xvfb for the VA display) and compares every
 picture with libavcodec.
 
+Open until the card is tested: whether the hardware decoder finishes a
+picture only when the next start code arrives (the simulator's decoder
+model does). Then a client that waits for a picture right after
+submitting it (FFmpeg's MPEG-2 B pictures, single-threaded low-delay
+H.264) costs the 200 ms stall and a flush per picture, and the driver
+needs an end-of-picture marker instead.
+
+## Testing without a card
 
 `SPURS_SIM=$PWD/sim/libspurs-sim.so` makes libspurs use the simulator:
 the driver interface, the SP3 runtime ops (host and SPU side), SPU threads
