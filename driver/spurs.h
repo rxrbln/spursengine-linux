@@ -98,9 +98,6 @@
 #define SP3_SC_ENTER_D3		0x02
 #define SP3_SC_SYSTEM_CONFIG	0x03
 
-/* response mailbox word */
-#define RES_VALID		0x10000
-
 /* event ring */
 #define EVT_BOOT_COMPLETE	1
 #define EVT_BUSY		2

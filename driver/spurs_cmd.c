@@ -167,12 +167,16 @@ static struct spurs_req *spurs_find(struct spurs_dev *d, u16 type, u16 sid, u16 
 	return NULL;
 }
 
-/* inbound mailbox 1: response slots first..last (bits 7:0, 15:8), valid bit 16 */
+/*
+ * inbound mailbox 1: response slots first..last (bits 7:0, 15:8); Toshiba's
+ * Linux driver requires the valid bit 16, the Windows driver for this
+ * firmware only rejects bits 31:17
+ */
 void spurs_responses(struct spurs_dev *d, u32 v)
 {
 	unsigned int first = v & 0xff, last = (v >> 8) & 0xff, i;
 
-	if ((v & 0xfffe0000) || !(v & RES_VALID) || first >= d->n_res || last >= d->n_res) {
+	if ((v & 0xfffe0000) || first >= d->n_res || last >= d->n_res) {
 		dev_warn(&d->pdev->dev, "bad response range %08x\n", v);
 		spurs_mbox(d, 1, v);
 		return;
