@@ -191,7 +191,9 @@ void spurs_boot_request(struct spurs_dev *d, u32 v)
 	d->boot_status[0] = v;
 	dev_dbg(&d->pdev->dev, "boot request %08x, mailbox 5 %08x\n", v, d->boot_status[1]);
 	switch (v >> 24) {
-	case 0x00:	/* init reply written */
+	case 0x00:	/* only 1 reports the init reply written */
+		if (v != 1)
+			goto fail;
 		if (spurs_init_reply(d)) {
 			spurs_boot_fail(d, -EIO);
 			return;
@@ -201,11 +203,11 @@ void spurs_boot_request(struct spurs_dev *d, u32 v)
 		return;
 	case 0x01:	/* copy cc * 128 bytes from payload ss * 128 to window dd * 128 */
 		if (spurs_fw_to_window(d, (v >> 16 & 0xff) << 7, (v >> 8 & 0xff) << 7, (v & 0xff) << 7))
-			dev_err(&d->pdev->dev, "boot copy request %08x out of range\n", v);
+			goto fail;
 		break;
 	case 0x02:	/* init block */
 		if (v & 0x00ff0000)
-			break;
+			goto fail;
 		spurs_init_block(d);
 		return;
 	case 0x03:	/* boot descriptor list */
@@ -216,10 +218,14 @@ void spurs_boot_request(struct spurs_dev *d, u32 v)
 		spurs_mbox(d, 7, 0);
 		break;
 	default:
-		dev_warn(&d->pdev->dev, "unknown boot request %08x\n", v);
-		break;
+		goto fail;
 	}
 	spurs_mbox(d, 0, v);
+	return;
+fail:
+	/* any other value is a boot error report: abort like Windows (28c88) */
+	dev_err(&d->pdev->dev, "boot error %08x, mailbox 5 %08x\n", v, d->boot_status[1]);
+	spurs_boot_fail(d, -EIO);
 }
 
 int spurs_boot(struct spurs_dev *d, u32 flags)
