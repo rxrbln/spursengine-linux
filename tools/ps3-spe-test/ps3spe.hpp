@@ -112,14 +112,23 @@ struct Buf {
 		memcpy(q + 7, w, 4 * n);
 		check(raw_cmd(c, 0x91, q, 7 + n, q, 2), "memory write");
 	}
-	/* a word as the SPEs' atomic caches have it */
+	/* words as the SPEs' atomic caches have it */
 	uint32_t peek(uint32_t off)
 	{
-		const uint32_t q[7] = { name, off, 0x101, 0, 0, 0, 4 };
-		uint32_t r[3] = {};
+		uint32_t w;
 
-		check(raw_cmd(c, 0x91, q, 7, r, 3), "memory read");
-		return r[2];
+		peek(off, &w, 1);
+		return w;
+	}
+	void peek(uint32_t off, uint32_t *w, unsigned int n)
+	{
+		const uint32_t q[7] = { name, off, 0x101, 0, 0, 0, 4 * n };
+		uint32_t r[2 + 120];
+
+		if (n > 120)
+			throw std::runtime_error("peek size");
+		check(raw_cmd(c, 0x91, q, 7, r, 2 + n), "memory read");
+		memcpy(w, r + 2, 4 * n);
 	}
 };
 
@@ -128,6 +137,10 @@ struct Program {
 	struct spurs_program p = {};
 
 	Program(Card &card, const char *path) : c(card) { check(spurs_program_load_file(c.s, path, &p), path); }
+	Program(Card &card, const void *elf, size_t size) : c(card)
+	{
+		check(spurs_program_load(c.s, elf, size, &p), "program");
+	}
 	~Program() { spurs_program_unload(c.s, &p); }
 	Program(const Program &) = delete;
 };

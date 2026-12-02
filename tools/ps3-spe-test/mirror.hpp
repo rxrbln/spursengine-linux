@@ -16,11 +16,19 @@ static void swap_copy(uint8_t *d, const uint8_t *s, size_t n, unsigned int el)
 
 	if (el == 1) {
 		memcpy(d, s, n);
-		return;
+	} else if (el == 2) {
+		for (i = 0; i < n; i += 2) {
+			uint16_t v;
+
+			memcpy(&v, s + i, 2);
+			v = __builtin_bswap16(v);
+			memcpy(d + i, &v, 2);
+		}
+	} else {
+		for (i = 0; i < n; i += el)
+			for (unsigned int k = 0; k < el; k++)
+				d[i + k] = s[i + el - 1 - k];
 	}
-	for (i = 0; i < n; i += el)
-		for (unsigned int k = 0; k < el; k++)
-			d[i + k] = s[i + el - 1 - k];
 }
 
 static double up_s, down_s;
