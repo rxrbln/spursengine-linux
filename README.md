@@ -339,28 +339,32 @@ references move as needed.
 
 Identical to dav1d's C on eight streams (322x242 to 1920x1080, 64 and 128
 superblocks, 1 and 2 tile columns) with every block on the SPEs, also with 2
-and 3 SPEs. With every fifth frame forced to the host as well. Decoding speed in frames
-per second, MHX-C1 in an FX-6100 box, one x86 thread of dav1d without assembly
-(298 frames, null muxer):
+and 3 SPEs. Decoding speed in frames per second, MHX-C1 in an FX-6100 box, one
+x86 thread of dav1d without assembly (298 frames, null muxer):
 
 | Stream | 4 SPEs | x86 core, C |
 |---|---|---|
-| svt_720p | 36.2 | 40.1 |
-| aom_720p (128x128) | 29.7 | 36.2 |
-| svt_1080p | 19.6 | 18.5 |
-| aom_1080p (128x128) | 17.0 | 19.3 |
+| svt_720p | 38.7 | 40.1 |
+| aom_720p (128x128) | 32.5 | 36.2 |
+| svt_1080p | 24.2 | 18.5 |
+| aom_1080p (128x128) | 19.2 | 19.3 |
 
-Three frames are in flight (`--framedelay`, 1: 27.7, 21.4, 16.1 and 14.1 fps): the
-host is in the next frame's entropy while the SPEs finish the ones before. With
-damaged streams this reports and decodes errors like dav1d's frame threads, not
-like its single threaded mode. svt_720p needs about 34 ms of filters, 6 ms of
-deblocking, 34 ms of inter and 3 ms of intra reconstruction per frame, summed
-over the SPEs: each is busy for 19 to 20 of 28 ms. The coefficients go up as bitmaps and nonzero quadwords
-(svt_720p 546 instead of 1232 KB per frame), a row costs at most an upload and one ring
-command, queued rows go together, one thread polls the results, and the planes are
-downloaded by a thread each, rows that join in one transfer. A card command takes
-about 0.2 ms and commands of several threads overlap. Not tested:
-recovery after a card error. The build is 8 bit only (`-Dbitdepths=8`).
+Three frames are in flight (`--framedelay`, 1: 34.8, 23.1, 21.1 and 16.0 fps):
+the host is in the next frame's entropy while the SPEs finish the ones before.
+With damaged streams this reports and decodes errors like dav1d's frame
+threads, not like its single threaded mode. svt_720p needs about 17 ms of
+CDEF and restoration, 6 ms of deblocking, 34 ms of inter and 4 ms of intra
+reconstruction per frame, summed over the SPEs.
+
+The coefficients go up as bitmaps and nonzero quadwords (svt_720p 546 instead
+of 1232 KB per frame). A row costs at most an upload and one ring command,
+queued rows go together, one thread polls the results. The planes are
+downloaded by a thread each, rows that join in one transfer. A card command
+takes about 0.2 ms, commands of several threads overlap.
+
+The build is 8 bit only (`-Dbitdepths=8`). Not tested: recovery after a card
+error. Frames forced to the host between the others were last tested before
+the byte CDEF (every fifth one, identical).
 
 ## PS3 SPU programs
 
