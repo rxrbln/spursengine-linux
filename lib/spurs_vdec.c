@@ -107,7 +107,7 @@ static void picture_event(struct spurs_vdec *d, const uint8_t *m)
 		p->crop_top = si_crop(s, VDEC_SI_CROP_TOP);
 	}
 	hi = si(s, VDEC_SI_PTS_HI);
-	p->has_pts = hi != VDEC_SI_NONE && (hi & 0x80000000u);
+	p->has_pts = hi != VDEC_SI_NONE;
 	p->pts = (uint64_t)(hi & 1) << 32 | si(s, VDEC_SI_PTS_LO);
 	p->progressive = si(s, VDEC_SI_PROGRESSIVE) == 1;
 	p->top_field_first = si(s, VDEC_SI_TFF) == 1;

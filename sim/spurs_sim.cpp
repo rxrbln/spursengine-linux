@@ -333,8 +333,12 @@ void Service::store(AVFrame *f, unsigned int slot)
 	SW(si.data(), 0x28 / 4, ip == 1 ? h : vh);
 	SW(si.data(), 0xc4 / 4, !(f->flags & AV_FRAME_FLAG_INTERLACED));
 	SW(si.data(), 0xc8 / 4, !!(f->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST));
+	/* like the card: 0x7fffffff marks a missing PTS / DTS */
+	SW(si.data(), 0xdc / 4, 0x7fffffff);
+	SW(si.data(), 0xe8 / 4, 0x7fffffff);
+	SW(si.data(), 0xec / 4, 0x7fffffff);
 	if (f->pts != AV_NOPTS_VALUE) {
-		SW(si.data(), 0xdc / 4, 0x80000000u | uint32_t(f->pts >> 32 & 1));
+		SW(si.data(), 0xdc / 4, uint32_t(f->pts >> 32 & 1));
 		SW(si.data(), 0xe0 / 4, uint32_t(f->pts));
 	}
 	memcpy(side->d.data() + slot * 0x180, si.data(), 0x180);

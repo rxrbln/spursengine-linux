@@ -66,7 +66,7 @@
 #define VDEC_SI_PROGRESSIVE_SEQ	0xc0
 #define VDEC_SI_PROGRESSIVE	0xc4
 #define VDEC_SI_TFF		0xc8
-#define VDEC_SI_PTS_HI		0xdc	/* bit 31 PTS present, bit 0 PTS bit 32 */
+#define VDEC_SI_PTS_HI		0xdc	/* bit 0 PTS bit 32; VDEC_SI_NONE: no PTS */
 #define VDEC_SI_PTS_LO		0xe0
 #define VDEC_SI_NONE		0x7fffffff
 
