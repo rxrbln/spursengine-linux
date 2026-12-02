@@ -4,13 +4,21 @@
  * src/spe/spe_card.h. The pictures stay in card memory as references, a
  * superblock row's jobs go up in one transfer each for reconstruction and
  * filters, the SPEs take them from job rings and wait for each other through
- * progress lines; the host polls the jobs' status words.
+ * progress lines; the host polls the jobs' status words. A command takes about
+ * 0.2 ms: a thread hands the rows over, another one downloads each stripe as
+ * its filter job completes.
  *
  * Copyright © 2026, René Rebe <rene@exactco.de>
  */
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <unordered_map>
 #include "av1pack.hpp"
 extern "C" {
@@ -49,17 +57,20 @@ struct Picture {
 		return h == height && stride[0] == (size_t)st[0] && stride[1] == (size_t)st[1] &&
 		       ptr[1] == (uint8_t *)(uintptr_t)data[1] && ptr[2] == (uint8_t *)(uintptr_t)data[2];
 	}
-	void copy(bool up)
+	void up()
+	{
+		for (int p = 0; p < 3; p++)
+			buf->write(ptr[p], stride[p] * ((h + !!p) >> !!p), off[p]);
+		valid = true;
+	}
+	/* the luma rows y0 .. y1 - 1 and their chroma; y0 a multiple of 8 */
+	void rows_down(int y0, int y1)
 	{
 		for (int p = 0; p < 3; p++) {
-			const size_t n = stride[p] * ((h + !!p) >> !!p);
+			const size_t a = (y0 >> !!p) * stride[p], e = ((y1 + !!p) >> !!p) * stride[p];
 
-			if (up)
-				buf->write(ptr[p], n, off[p]);
-			else
-				buf->read(ptr[p], n, off[p]);
+			buf->read(ptr[p] + a, e - a, off[p] + a);
 		}
-		valid = true;
 	}
 };
 
@@ -81,58 +92,146 @@ struct Arena {
 	void take(size_t n) { at += (n + 127) & ~(size_t)127; }
 };
 
-struct Where {
-	Buf *buf;
-	uint32_t off;		/* of the job's status word, its ticks behind it */
-	unsigned int ticks;
+/* work in order on a thread of its own; its first error stays */
+class Worker {
+	std::mutex m;
+	std::condition_variable more, idle;
+	std::deque<std::function<void()>> q;
+	bool busy = false, quit = false;
+	std::string error;
+	std::thread t;
+
+	void run()
+	{
+		std::unique_lock<std::mutex> l(m);
+
+		for (;;) {
+			more.wait(l, [&] { return quit || !q.empty(); });
+			if (q.empty())
+				return;
+			const auto f = std::move(q.front());
+
+			q.pop_front();
+			busy = true;
+			l.unlock();
+			std::string e;
+			try {
+				if (!failed)
+					f();
+			} catch (const std::exception &x) {
+				e = x.what();
+			}
+			l.lock();
+			busy = false;
+			if (!e.empty())
+				error = e, failed = true;
+			if (q.empty() || failed)
+				idle.notify_all();
+		}
+	}
+
+public:
+	std::atomic<bool> failed{false};
+
+	Worker() : t([this] { run(); }) {}
+	~Worker()
+	{
+		{
+			std::lock_guard<std::mutex> l(m);
+			quit = true;
+		}
+		more.notify_one();
+		t.join();
+	}
+	void add(std::function<void()> f)
+	{
+		{
+			std::lock_guard<std::mutex> l(m);
+			q.push_back(std::move(f));
+		}
+		more.notify_one();
+	}
+	void check()
+	{
+		std::lock_guard<std::mutex> l(m);
+
+		if (failed)
+			throw std::runtime_error(error);
+	}
+	/* until all of it is done */
+	void drain()
+	{
+		std::unique_lock<std::mutex> l(m);
+
+		idle.wait(l, [&] { return failed || (q.empty() && !busy); });
+		if (failed)
+			throw std::runtime_error(error);
+	}
+};
+
+/* jobs of a program handed over together: one read shows all their results */
+struct Group {
+	struct Job {
+		volatile int32_t *status;	/* the host's copy, its ticks behind it */
+		uint32_t off;
+		unsigned int ticks;
+	};
+	Buf *buf = nullptr;
+	uint32_t at = 0, size = 0;
+	uint64_t seq = 0;			/* the upload it is in */
+	std::vector<Job> jobs;
+	int y0 = 0, y1 = 0;			/* the rows its stripes complete */
+
+	void add(volatile int32_t *status, uint32_t off, unsigned int ticks) { jobs.push_back({ status, off, ticks }); }
 };
 
 class Av1Card {
-	enum { RING_SZ = sizeof(struct spe_ring) };
+	enum { RING_SZ = sizeof(struct spe_ring), LINE = 128, MAX_SLOTS = 16 };
 	struct Ring {
 		uint32_t off, write;
 	};
 	Card c;
 	std::unique_ptr<Program> pf, rc;
-	std::unique_ptr<Buf> lines, masks, edge, lpf;	/* the lines: rings, progress, claims; never freed in use */
+	/* lock lines (rings and progress, claims): never freed while the SPEs run */
+	std::unique_ptr<Buf> lines, claims;
+	std::vector<std::unique_ptr<Buf>> old_claims;
+	std::unique_ptr<Buf> masks, edge, lpf;
 	Ring ring[2] = {};
+	int n_spe[2];
 	std::vector<std::unique_ptr<Spe>> spes;
 	std::map<uintptr_t, std::unique_ptr<Picture>> pics;
-	std::map<uint64_t, unsigned int> claims;	/* host claim line -> slot */
-	std::vector<Arena> slot;
-	Arena filter;
-	std::unordered_map<volatile int32_t *, Where> where;
+	Arena arena;				/* the frame's uploads */
+	std::unordered_map<volatile int32_t *, std::shared_ptr<Group>> where;
 	std::vector<std::pair<int, void *>> batch;
 	struct spe_card_frame f = {};
 	struct ir_frame frame;
 	Picture *cur = nullptr;
-	uint64_t frames = 0;
-	double t_pack = 0, t_up = 0, t_wait = 0, t_down = 0;
-	uint64_t bytes_up = 0, polls = 0;
+	std::mutex m;
+	std::condition_variable uploaded;
+	uint64_t n_handed = 0, n_uploaded = 0, frames = 0, bytes_up = 0;
+	double t_pack = 0, t_up = 0, t_wait = 0, t_fwait = 0, t_down = 0;
+	std::unique_ptr<Worker> submitter, finisher;
 
-	enum { LINES = 128, MAX_SLOTS = 16 };
-	uint32_t at_progress() const { return 2 * RING_SZ; }
-	uint32_t at_claim(unsigned int s) const { return at_progress() + LINES * (2 + MAX_SLOTS + s); }
+	enum { AT_PROGRESS = 2 * RING_SZ, AT_COLS = AT_PROGRESS + 2 * LINE, AT_END = AT_COLS + MAX_SLOTS * LINE };
 
 	uint32_t line(uint64_t host) const
 	{
 		const uint64_t col = (uintptr_t)f.col_progress;
 
 		if (host == (uintptr_t)f.progress)
-			return lines->ea + at_progress();
+			return lines->ea + AT_PROGRESS;
 		if (host == (uintptr_t)f.ip_progress)
-			return lines->ea + at_progress() + LINES;
-		if (host < col || host >= col + LINES * f.slots)
+			return lines->ea + AT_PROGRESS + LINE;
+		if (host < col || host >= col + LINE * f.slots)
 			throw std::runtime_error("unknown progress line");
-		return lines->ea + at_progress() + LINES * 2 + (host - col);
+		return lines->ea + AT_COLS + (host - col);
 	}
-	unsigned int slot_of(uint64_t claim)
+	static void clear(Buf &b, uint32_t off, uint32_t end)
 	{
-		const auto i = claims.emplace(claim, claims.size()).first;
+		const uint32_t zero[120] = {};
 
-		if (i->second >= MAX_SLOTS)
-			throw std::runtime_error("too many rows in flight");
-		return i->second;
+		for (; off < end; off += sizeof(zero))
+			b.poke(off, zero, std::min<uint32_t>(sizeof(zero), end - off) / 4);
 	}
 	Picture &picture(const uint64_t data[3], const int32_t stride[2], int h)
 	{
@@ -167,17 +266,7 @@ class Av1Card {
 		r.write += jobs.size();
 		lines->poke(r.off + offsetof(struct spe_ring, write), &r.write, 1);
 	}
-	void upload(Arena &a, const std::pair<Buf *, uint32_t> &r, size_t bound, Pack &p)
-	{
-		if (p.d.size() > bound)
-			throw std::runtime_error("row larger than its bound");
-		const double t = now_s();
 
-		r.first->write(p.d.data(), p.d.size(), r.second);
-		a.take(p.d.size());
-		t_up += now_s() - t;
-		bytes_up += p.d.size();
-	}
 	template <class T> static size_t bound_cmds(const T *v, int n)
 	{
 		size_t s = (sizeof(T) + 32) * n;
@@ -186,82 +275,18 @@ class Av1Card {
 			s += v[i].cf_len + v[i].cbi_len;
 		return s;
 	}
-
-	void flush_rc()
+	static size_t bound_rc(const struct ir_job *ir, const struct ip_job *ip)
 	{
-		std::vector<struct ir_job *> ir;
-		struct ip_job *ip = nullptr;
-
-		for (auto &b : batch)
-			if (b.first == PROG_IR)
-				ir.push_back((struct ir_job *)b.second);
-			else if (b.first == PROG_IP)
-				ip = (struct ip_job *)b.second;
-		if (!ip)
-			throw std::runtime_error("a row without intra job");
-
-		const double t0 = now_s(), up0 = t_up;
-		const unsigned int s = slot_of(ip->claim);
-		const struct ir_cmd *ic = ir.empty() ? nullptr : (const struct ir_cmd *)(uintptr_t)ir[0]->cmds;
-		const uint32_t *ch = ir.empty() ? nullptr : (const uint32_t *)(uintptr_t)ir[0]->chunks;
 		const struct ip_cmd *pc = (const struct ip_cmd *)(uintptr_t)ip->cmds;
-		const int n = ic ? ch[ir[0]->n_chunks] : 0;
-		size_t bound = 4096 + sizeof(frame) + (n ? bound_cmds(ic, n) + 4 * (ir[0]->n_chunks + 1) : 0) +
-			       bound_cmds(pc, ip->n) + sizeof(struct ir_job) * ir.size() + sizeof(struct ip_job);
+		size_t n = 4096 + sizeof(frame) + bound_cmds(pc, ip->n) + sizeof(*ip);
 
 		for (int i = 0; i < ip->n; i++)
-			bound += pc[i].pal ? 64 * 64 / 2 + 32 * 32 / 2 + 64 : 0;
-		if (slot.size() <= s)
-			slot.resize(s + 1);
-		slot[s].reset();		/* dav1d waited for the slot's previous row */
-
-		const auto r = slot[s].room(c, bound);
-		const uint32_t ea = r.first->ea + r.second, claim = lines->ea + at_claim(s), zero[32] = {};
-		std::vector<uint64_t> jobs;
-		Pack p;
-
-		lines->poke(at_claim(s), zero, 32);
-		const uint32_t fr = ea + p.add(&frame, sizeof(frame), 1, 128);
-
-		if (n) {
-			const uint32_t cmds = ea + pack_ir(p, ic, n, ea, masks->ea);
-			const uint32_t chunks = ea + p.add(ch, 4 * (ir[0]->n_chunks + 1), 4);
-
-			p.d.resize(p.d.size() + 32);
-			for (auto *j : ir) {
-				struct ir_job k = *j;
-
-				k.frame = fr, k.cmds = cmds, k.chunks = chunks, k.claim = claim;
-				sw(k.frame), sw(k.cmds), sw(k.chunks), sw(k.claim), sw(k.n_chunks), sw(k.sb128), sw(k.status);
-				const uint32_t at = p.add(&k, sizeof(k), 1, 128);
-
-				jobs.push_back(ea + at);
-				where[&j->status] = { r.first, (uint32_t)(r.second + at + offsetof(struct ir_job, status)), 4 };
-			}
-		}
-		struct ip_job k = *ip;
-
-		k.frame = fr;
-		k.cmds = ea + pack_ip(p, pc, ip->n, ea, masks->ea);
-		for (int i = 0; i < 3; i++)
-			k.ipred_edge[i] = edge->ea + i * f.ipred_edge_sz;
-		k.claim = claim;
-		k.progress = line(k.progress), k.col = line(k.col), k.col_above = line(k.col_above);
-		sw(k.frame), sw(k.cmds), swa(k.ipred_edge), sw(k.claim), sw(k.progress), sw(k.col), sw(k.col_above);
-		sw32(&k.n, k.pad);
-		sw(k.status);
-		const uint32_t at = p.add(&k, sizeof(k), 1, 128);
-
-		jobs.push_back((ea + at) | 1);
-		where[&ip->status] = { r.first, (uint32_t)(r.second + at + offsetof(struct ip_job, status)), 3 };
-		upload(slot[s], r, bound, p);
-		/* as the SPEs leave them on a PS3, for the next frame's entropy pass */
-		for (auto &x : p.clear)
-			memset(x.first, 0, x.second);
-		push(ring[1], jobs);
-		t_pack += now_s() - t0 - (t_up - up0);
+			n += pc[i].pal ? 64 * 64 / 2 + 32 * 32 / 2 + 64 : 0;
+		if (ir)
+			n += bound_cmds((const struct ir_cmd *)(uintptr_t)ir->cmds,
+					((const uint32_t *)(uintptr_t)ir->chunks)[ir->n_chunks]) + 4 * (ir->n_chunks + 1);
+		return n;
 	}
-
 	static int map_row0(const struct pf_spe_job *j) { return j->y0 >> 6; }
 	static int map_rows(const struct pf_spe_job *j)
 	{
@@ -276,6 +301,40 @@ class Av1Card {
 			       (size_t)(34 + 18) * 2 * j->lf_b4_stride;
 		return 4096 + sizeof(*j) + sizeof(struct pf_cdef_blk) * j->sb64w * map_rows(j) +
 		       sizeof(struct pf_lr_unit) * (j->lr_n[0] + j->lr_n[1] + j->lr_n[2]);
+	}
+
+	/* a row's reconstruction jobs, big-endian; the pack will be at ea */
+	void pack_rc(Pack &p, uint32_t ea, const std::vector<struct ir_job *> &ir, const struct ip_job *ip,
+		     std::vector<struct ir_job> &kr, struct ip_job &k)
+	{
+		const uint32_t claim = claims->ea + LINE * ip->sby;
+		const uint32_t fr = ea + p.add(&frame, sizeof(frame), 1, 128);
+
+		if (!ir.empty()) {
+			const uint32_t *ch = (const uint32_t *)(uintptr_t)ir[0]->chunks;
+			const struct ir_cmd *ic = (const struct ir_cmd *)(uintptr_t)ir[0]->cmds;
+			const uint32_t cmds = ea + pack_ir(p, ic, ch[ir[0]->n_chunks], ea, masks->ea);
+			const uint32_t chunks = ea + p.add(ch, 4 * (ir[0]->n_chunks + 1), 4);
+
+			p.d.resize(p.d.size() + 32);
+			for (auto *j : ir) {
+				kr.push_back(*j);
+				struct ir_job &q = kr.back();
+
+				q.frame = fr, q.cmds = cmds, q.chunks = chunks, q.claim = claim;
+				sw(q.frame), sw(q.cmds), sw(q.chunks), sw(q.claim), sw(q.n_chunks), sw(q.sb128), sw(q.status);
+			}
+		}
+		k = *ip;
+		k.frame = fr;
+		k.cmds = ea + pack_ip(p, (const struct ip_cmd *)(uintptr_t)ip->cmds, ip->n, ea, masks->ea);
+		for (int i = 0; i < 3; i++)
+			k.ipred_edge[i] = edge->ea + i * f.ipred_edge_sz;
+		k.claim = claim;
+		k.progress = line(k.progress), k.col = line(k.col), k.col_above = line(k.col_above);
+		sw(k.frame), sw(k.cmds), swa(k.ipred_edge), sw(k.claim), sw(k.progress), sw(k.col), sw(k.col_above);
+		sw32(&k.n, k.pad);
+		sw(k.status);
 	}
 	void pack_deblock(Pack &p, const struct pf_spe_job *j, struct pf_spe_job &k, uint32_t ea)
 	{
@@ -301,7 +360,7 @@ class Av1Card {
 			     (uint64_t)(r0 * row);
 		for (int i = 0; i < 3; i++) {
 			const struct pf_lr_unit *h = (const struct pf_lr_unit *)(uintptr_t)j->lr[i];
-			std::vector<struct pf_lr_unit> u(h, h + (j->lr_n[i] ? j->lr_n[i] : 0));
+			std::vector<struct pf_lr_unit> u(h, h + j->lr_n[i]);
 
 			for (auto &x : u) {
 				sw(x.x), sw(x.w);
@@ -313,54 +372,69 @@ class Av1Card {
 			k.lr[i] = u.empty() ? 0 : ea + p.add(u.data(), u.size() * sizeof(u[0]), 1);
 		}
 	}
-	void flush_pf()
+	struct pf_spe_job pack_pf(Pack &p, const struct pf_spe_job *j, uint32_t ea)
 	{
-		const double t0 = now_s(), up0 = t_up;
-		size_t bound = 0;
+		struct pf_spe_job k = *j;
 
-		for (auto &b : batch)
-			bound += bound_pf((const struct pf_spe_job *)b.second);
-
-		const auto r = filter.room(c, bound);
-		const uint32_t ea = r.first->ea + r.second;
-		std::vector<uint64_t> jobs;
-		Pack p;
-
-		for (auto &b : batch) {
-			struct pf_spe_job *j = (struct pf_spe_job *)b.second, k = *j;
-
-			for (int i = 0; i < 3; i++) {
-				k.pic[i] = cur->buf->ea + cur->off[i];
-				k.lpf[i] = lpf->ea + (j->lpf[i] - (uintptr_t)f.lpf);
-			}
-			k.progress = line(j->progress);
-			k.progress2 = j->progress2 ? line(j->progress2) : 0;
-			if (j->type == PF_JOB_DEBLOCK)
-				pack_deblock(p, j, k, ea);
-			else
-				pack_stripe(p, j, k, ea);
-			sw(k.type), sw(k.need), sw(k.progress), sw(k.progress2), sw(k.need2);
-			swa(k.pic), swa(k.lpf), sw(k.cdef_map), swa(k.lr);
-			sw32(k.stride, k.lf_level);
-			swa(k.lf_level), sw(k.lf_mask), sw(k.lf_lut);
-			sw32(&k.lf_sby, k.pad);
-			sw(k.status);
-			const uint32_t at = p.add(&k, sizeof(k), 1, 128);
-
-			jobs.push_back(ea + at);
-			where[&j->status] = { r.first, (uint32_t)(r.second + at + offsetof(struct pf_spe_job, status)), 3 };
+		for (int i = 0; i < 3; i++) {
+			k.pic[i] = cur->buf->ea + cur->off[i];
+			k.lpf[i] = lpf->ea + (j->lpf[i] - (uintptr_t)f.lpf);
 		}
-		upload(filter, r, bound, p);
-		push(ring[0], jobs);
-		t_pack += now_s() - t0 - (t_up - up0);
+		k.progress = line(j->progress);
+		k.progress2 = j->progress2 ? line(j->progress2) : 0;
+		if (j->type == PF_JOB_DEBLOCK)
+			pack_deblock(p, j, k, ea);
+		else
+			pack_stripe(p, j, k, ea);
+		sw(k.type), sw(k.need), sw(k.progress), sw(k.progress2), sw(k.need2);
+		swa(k.pic), swa(k.lpf), sw(k.cdef_map), swa(k.lr);
+		sw32(k.stride, k.lf_level);
+		swa(k.lf_level), sw(k.lf_mask), sw(k.lf_lut);
+		sw32(&k.lf_sby, k.pad);
+		sw(k.status);
+		return k;
+	}
+
+	/* until the group's jobs are done: the results in the host's copies, the status words last */
+	void finish(Group &g)
+	{
+		const double t = now_s();
+		std::vector<uint8_t> d(g.size);
+
+		/* before its upload the memory holds older jobs */
+		{
+			std::unique_lock<std::mutex> l(m);
+
+			while (n_uploaded < g.seq) {
+				uploaded.wait_for(l, std::chrono::milliseconds(50));
+				submitter->check();
+			}
+		}
+		for (;;) {
+			g.buf->read(d.data(), g.size, g.at);
+			if (std::all_of(g.jobs.begin(), g.jobs.end(),
+					[&](const Group::Job &j) { return spurs_be32(&d[j.off]) != 0xffffffff; }))
+				break;
+			if (now_s() - t > 5) {
+				for (auto &s : spes)
+					fprintf(stderr, "av1 card: %s\n", s->describe().c_str());
+				throw std::runtime_error("jobs do not complete");
+			}
+			nap_us(200);
+		}
+		for (auto &j : g.jobs) {
+			for (unsigned int k = 1; k <= j.ticks; k++)
+				((volatile uint32_t *)j.status)[k] = spurs_be32(&d[j.off + 4 * k]);
+			__atomic_store_n(j.status, (int32_t)spurs_be32(&d[j.off]), __ATOMIC_RELEASE);
+		}
 	}
 
 public:
 	bool dead = false;
 
-	Av1Card(int n, int n_pf)
+	Av1Card(int n, int n_pf) : n_spe{ n_pf, n - n_pf }
 	{
-		const std::vector<uint8_t> z(at_claim(MAX_SLOTS));
+		const std::vector<uint8_t> z(AT_END);
 
 		pf.reset(new Program(c, card_pf_spu, card_pf_spu_end - card_pf_spu));
 		rc.reset(new Program(c, card_rc_spu, card_rc_spu_end - card_rc_spu));
@@ -371,11 +445,13 @@ public:
 		ring[1].off = RING_SZ;
 		for (int i = 0; i < n; i++)
 			spes.emplace_back(new Spe(i < n_pf ? *pf : *rc, lines->ea + ring[i >= n_pf].off));
-		n_spe[0] = n_pf;
-		n_spe[1] = n - n_pf;
+		submitter.reset(new Worker);
+		finisher.reset(new Worker);
 	}
 	~Av1Card()
 	{
+		finisher.reset();
+		submitter.reset();
 		try {
 			/* a job address of 0 ends a thread */
 			for (int i = 0; i < 2 && !dead; i++)
@@ -386,16 +462,20 @@ public:
 		} catch (const std::exception &e) {
 			fprintf(stderr, "av1 card: %s\n", e.what());
 		}
+		spes.clear();
 		if (frames)
-			fprintf(stderr, "av1 card: per frame packing %.2f ms, upload %.2f ms (%.0f KB), waiting %.2f ms "
-				"(%.0f polls), download %.2f ms\n", t_pack * 1e3 / frames, t_up * 1e3 / frames,
-				bytes_up / 1024. / frames, t_wait * 1e3 / frames, (double)polls / frames,
-				t_down * 1e3 / frames);
+			fprintf(stderr, "av1 card: per frame packing %.2f ms, waiting %.2f ms; upload %.2f ms (%.0f KB); "
+				"waiting for the filters %.2f ms, download %.2f ms\n", t_pack * 1e3 / frames,
+				t_wait * 1e3 / frames, t_up * 1e3 / frames, bytes_up / 1024. / frames,
+				t_fwait * 1e3 / frames, t_down * 1e3 / frames);
 	}
 	void frame_start(const struct spe_card_frame &n)
 	{
-		const uint32_t zero[120] = {};
-
+		submitter->drain();
+		finisher->drain();
+		batch.clear();
+		where.clear();
+		arena.reset();
 		f = n;
 		frame = *f.irf;
 		frames++;
@@ -412,27 +492,35 @@ public:
 			Picture &p = picture(r.data, r.stride, r.h);
 
 			if (!p.valid)
-				p.copy(true);
+				p.up();
 			for (int i = 0; i < 3; i++)
 				r.data[i] = p.buf->ea + p.off[i];
 		}
+		const uint32_t claim_sz = LINE * ((frame.h + 63) >> 6);
+
 		sw_frame(frame);
 		if (!edge || edge->size < 3 * f.ipred_edge_sz)
 			edge.reset(), edge.reset(new Buf(c, 3 * f.ipred_edge_sz));
 		if (!lpf || lpf->size < f.lpf_sz)
 			lpf.reset(), lpf.reset(new Buf(c, f.lpf_sz));
-		filter.reset();
-		where.clear();
-		/* the progress lines; the previous frame's jobs are done */
-		for (uint32_t o = at_progress(), e = at_claim(0); o < e; o += sizeof(zero))
-			lines->poke(o, zero, std::min<uint32_t>(sizeof(zero), e - o) / 4);
+		if (!claims || claims->size < claim_sz) {
+			if (claims)
+				old_claims.push_back(std::move(claims));
+			claims.reset(new Buf(c, claim_sz));
+		}
+		/* the previous frame's jobs are done */
+		submitter->add([this, claim_sz] {
+			clear(*lines, AT_PROGRESS, AT_COLS + LINE * f.slots);
+			clear(*claims, 0, claim_sz);
+		});
 	}
 	void frame_end()
 	{
 		const double t = now_s();
 
-		cur->copy(false);
-		t_down += now_s() - t;
+		finisher->drain();
+		cur->valid = true;
+		t_wait += now_s() - t;
 	}
 	void frame_host(const void *data)
 	{
@@ -442,51 +530,149 @@ public:
 			i->second->valid = false;
 	}
 	void submit(int prog, void *job) { batch.emplace_back(prog, job); }
+
+	/* the collected jobs (a row's reconstruction, filters) in one upload, then to the rings */
 	void flush()
 	{
+		std::vector<struct ir_job *> ir;
+		std::vector<struct pf_spe_job *> pj;
+		struct ip_job *ip = nullptr, kp;
+		std::vector<struct ir_job> kr;
+		std::vector<struct pf_spe_job> kf;
+		size_t bound = 0;
+
 		if (batch.empty())
 			return;
-		if (batch[0].first == PROG_PF)
-			flush_pf();
-		else
-			flush_rc();
+		const double t0 = now_s();
+
+		for (auto &b : batch)
+			if (b.first == PROG_IR)
+				ir.push_back((struct ir_job *)b.second);
+			else if (b.first == PROG_IP)
+				ip = (struct ip_job *)b.second;
+			else
+				pj.push_back((struct pf_spe_job *)b.second);
 		batch.clear();
+		if (!ir.empty() && !ip)
+			throw std::runtime_error("a row without intra job");
+		if (ip)
+			bound += bound_rc(ir.empty() ? nullptr : ir[0], ip) + sizeof(struct ir_job) * ir.size();
+		for (auto *j : pj)
+			bound += bound_pf(j);
+
+		const auto r = arena.room(c, bound);
+		const uint32_t ea = r.first->ea + r.second;
+		const uint64_t seq = ++n_handed;
+		std::vector<uint64_t> jobs[2];
+		auto gr = std::make_shared<Group>(), gf = std::make_shared<Group>();
+		Pack p;
+
+		if (ip)
+			pack_rc(p, ea, ir, ip, kr, kp);
+		for (auto *j : pj)
+			kf.push_back(pack_pf(p, j, ea));
+
+		/* each program's jobs side by side */
+		const auto begin = [&](Group &g) {
+			p.d.resize((p.d.size() + 127) & ~(size_t)127);
+			g.buf = r.first, g.at = r.second + p.d.size(), g.seq = seq;
+			return (uint32_t)p.d.size();
+		};
+		const auto end = [&](Group &g) {
+			p.d.resize((p.d.size() + 127) & ~(size_t)127);
+			g.size = r.second + p.d.size() - g.at;
+		};
+		if (ip) {
+			const uint32_t b = begin(*gr);
+
+			for (size_t i = 0; i < ir.size(); i++) {
+				const uint32_t at = p.add(&kr[i], sizeof(kr[i]), 1, 128);
+
+				jobs[1].push_back(ea + at);
+				gr->add(&ir[i]->status, at - b + offsetof(struct ir_job, status), 4);
+				where[&ir[i]->status] = gr;
+			}
+			const uint32_t at = p.add(&kp, sizeof(kp), 1, 128);
+
+			jobs[1].push_back((ea + at) | 1);
+			gr->add(&ip->status, at - b + offsetof(struct ip_job, status), 3);
+			where[&ip->status] = gr;
+			end(*gr);
+		}
+		if (!pj.empty()) {
+			const uint32_t b = begin(*gf);
+
+			for (size_t i = 0; i < pj.size(); i++) {
+				const uint32_t at = p.add(&kf[i], sizeof(kf[i]), 1, 128);
+
+				jobs[0].push_back(ea + at);
+				gf->add(&pj[i]->status, at - b + offsetof(struct pf_spe_job, status), 3);
+				if (pj[i]->type == PF_JOB_STRIPE) {
+					gf->y0 = gf->y1 ? std::min(gf->y0, pj[i]->y0) : pj[i]->y0;
+					gf->y1 = std::max(gf->y1, pj[i]->y1);
+				}
+			}
+			end(*gf);
+		}
+		if (p.d.size() > bound)
+			throw std::runtime_error("row larger than its bound");
+		arena.take(p.d.size());
+		bytes_up += p.d.size();
+		/* as the SPEs leave them on a PS3, for the next frame's entropy pass */
+		for (auto &x : p.clear)
+			memset(x.first, 0, x.second);
+
+		auto d = std::make_shared<std::vector<uint8_t>>(std::move(p.d));
+
+		submitter->add([this, d, r, j0 = std::move(jobs[0]), j1 = std::move(jobs[1])] {
+			const double t = now_s();
+
+			r.first->write(d->data(), d->size(), r.second);
+			if (!j1.empty())
+				push(ring[1], j1);
+			if (!j0.empty())
+				push(ring[0], j0);
+			t_up += now_s() - t;
+			{
+				std::lock_guard<std::mutex> l(m);
+				n_uploaded++;
+			}
+			uploaded.notify_all();
+		});
+		if (!gf->jobs.empty())
+			finisher->add([this, gf] {
+				const double t = now_s();
+
+				finish(*gf);
+				const double t1 = now_s();
+
+				if (gf->y1)
+					cur->rows_down(gf->y0, gf->y1);
+				t_fwait += t1 - t;
+				t_down += now_s() - t1;
+			});
+		t_pack += now_s() - t0;
 	}
 	void wait(volatile int32_t *status)
 	{
+		flush();
 		const auto i = where.find(status);
 		const double t = now_s();
-		uint32_t r[5];
 
+		/* the finisher has the filter jobs */
 		if (i == where.end())
+			finisher->drain();
+		else
+			finish(*i->second);
+		if (*status == -1)
 			throw std::runtime_error("waiting for a job never submitted");
-		const Where &w = i->second;
-
-		for (;;) {
-			w.buf->peek(w.off, r, 1 + w.ticks);
-			polls++;
-			if (r[0] != 0xffffffff)
-				break;
-			if (now_s() - t > 5) {
-				for (auto &s : spes)
-					fprintf(stderr, "av1 card: %s\n", s->describe().c_str());
-				throw std::runtime_error("a job does not complete");
-			}
-			nap_us(100);
-		}
-		for (unsigned int k = 0; k < w.ticks; k++)
-			((volatile uint32_t *)status)[1 + k] = r[1 + k];
-		*status = r[0];
 		t_wait += now_s() - t;
 	}
-
-private:
-	int n_spe[2];
 };
 
 static std::unique_ptr<Av1Card> card;
 
-/* dav1d decodes the stream on the host after an error */
+/* an error fails the frame, dav1d decodes the later ones on the host (not tested) */
 template <class F> static int guarded(F f)
 {
 	if (!card || card->dead)

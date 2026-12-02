@@ -18,6 +18,7 @@ repository (`docs/hardware.md`, `boot.md`, `host-protocol.md`, `runtime.md`,
 | `lib/` | libspurs: SP3 runtime access, hardware video decoding and encoding (`spurs.h`, `spurs_vdec.h`, `spurs_venc.h`) |
 | `spu/` | SPU programs for the card runtime: `vdec/vdec.elf` and `venc/venc.elf`, the decoder and encoder control programs |
 | `va/` | VA-API driver `spurs_drv_video.so` (MPEG-2, H.264 decoding and encoding, VC-1 decoding through libspurs) |
+| `av1/` | AV1 decoding on the SPEs: the backend of dav1d's SPE code (no codec hardware for AV1) |
 | `sim/` | card simulator for testing without hardware (`SPURS_SIM=.../libspurs-sim.so`) |
 | `tools/spurs-bringup/` | card bring-up and test tool, with a minimal SPU test program |
 | `tools/spurs-vdec-test/` | decodes a stream on the card and compares every picture with libavcodec |
@@ -317,6 +318,43 @@ model does). Then a client that waits for a picture right after
 submitting it (FFmpeg's MPEG-2 B pictures, single-threaded low-delay
 H.264) costs the 200 ms stall and a flush per picture, and the driver
 needs an end-of-picture marker instead.
+
+## AV1 on the SPEs
+
+`av1/` decodes AV1 (8 bit 4:2:0) on the four SPEs with the PS3's SPU programs
+and a dav1d 1.5.5 carrying `patches/dav1d-spe.patch` of the ps3/rsx
+repository, meson `-Dspe=card`. `make -C av1` builds the SPU programs with
+polled job rings, the backend (`card-av1.cpp`) and the dav1d tool; on the box:
+
+    ./dav1d --threads 1 --spe 4 -i stream.ivf -o out.y4m
+    ./check.sh ./dav1d stream.ivf...    # against dav1d's C code, and the speed
+
+The host decodes the entropy; motion compensation, intra prediction, inverse
+transforms, deblocking, CDEF and loop restoration run on the SPEs (one of
+the four filters). References stay in card memory; every superblock row is one
+upload, finished stripes are downloaded while the next rows are decoded. Frames
+the SPEs can not do completely (scaled references, super resolution, intra
+block copy, neither CDEF nor loop restoration) are decoded on the host, the
+references move as needed.
+
+Identical to dav1d's C on eight streams (322x242 to 1920x1080, 64 and 128
+superblocks, 1 and 2 tile columns) with every block on the SPEs, with 2 and 3
+SPEs, and with every fifth frame forced to the host. Decoding speed in frames
+per second, MHX-C1 in an FX-6100 box, one x86 thread of dav1d without assembly
+(298 frames, null muxer):
+
+| Stream | 4 SPEs | x86 core, C |
+|---|---|---|
+| svt_720p | 18.0 | 40.1 |
+| aom_720p (128x128) | 14.5 | 36.2 |
+| svt_1080p | 9.2 | 18.5 |
+| aom_1080p (128x128) | 9.1 | 19.3 |
+
+svt_720p needs about 34 ms of filters and 6 ms of deblocking on one SPE and
+105 ms of reconstruction over the other three per frame (38 ms of it inverse
+transforms, still in C). The frames do not overlap. A card command takes about
+0.2 ms, so the number of commands matters more than their size. Not tested:
+recovery after a card error. The build is 8 bit only (`-Dbitdepths=8`).
 
 ## PS3 SPU programs
 
