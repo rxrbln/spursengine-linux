@@ -277,7 +277,7 @@ static void *output_thread(void *arg)
 	return NULL;
 }
 
-VAStatus ctx_create(struct drv *drv, VAProfile profile, struct ctx **out)
+VAStatus ctx_create(struct drv *drv, VAProfile profile, int width, int height, struct ctx **out)
 {
 	struct spurs_vdec_config cfg = { 0 };
 	struct ctx *c = calloc(1, sizeof(*c));
@@ -298,6 +298,9 @@ VAStatus ctx_create(struct drv *drv, VAProfile profile, struct ctx **out)
 	pthread_mutex_init(&c->feed_lock, NULL);
 
 	cfg.codec = c->codec;
+	/* the context size bounds the stream: smaller services leave card memory for more streams */
+	cfg.max_width = width;
+	cfg.max_height = height;
 	/* VA-API passes no SEI: start at any I picture, not only at IDR / recovery points */
 	cfg.start_any_i = 1;
 	ret = spurs_vdec_open(drv->s, &cfg, &c->vd);
@@ -305,7 +308,7 @@ VAStatus ctx_create(struct drv *drv, VAProfile profile, struct ctx **out)
 		fprintf(stderr, "spurs_drv_video: no decoder: %s\n", spurs_strerror(ret));
 		pthread_mutex_destroy(&c->feed_lock);
 		free(c);
-		return ret == SP3_RC_RESOURCE_NOT_AVAILABLE ? VA_STATUS_ERROR_HW_BUSY :
+		return ret == SP3_RC_RESOURCE_NOT_AVAILABLE || ret == -EBUSY ? VA_STATUS_ERROR_HW_BUSY :
 		       VA_STATUS_ERROR_OPERATION_FAILED;
 	}
 	if (pthread_create(&c->thread, NULL, output_thread, c)) {

@@ -556,7 +556,7 @@ static VAStatus create_context(VADriverContextP ctx, VAConfigID config, int widt
 		return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
 	if (ep == VAEntrypointEncSlice)
 		return create_encoder(drv, profile, rc_mode, width, height, id);
-	st = ctx_create(drv, profile, &c);
+	st = ctx_create(drv, profile, width, height, &c);
 	if (st)
 		return st;
 	pthread_mutex_lock(&drv->lock);

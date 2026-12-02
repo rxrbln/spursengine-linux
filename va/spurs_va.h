@@ -84,7 +84,7 @@ uint64_t now_ms(void);
 void drv_wait(struct drv *drv, uint64_t ms);
 
 /* decode.c, the drv lock held unless noted */
-VAStatus ctx_create(struct drv *drv, VAProfile profile, struct ctx **out);	/* drv lock not held */
+VAStatus ctx_create(struct drv *drv, VAProfile profile, int width, int height, struct ctx **out);	/* drv lock not held */
 void ctx_set_id(struct ctx *c, VAContextID id);
 /* out of the heap: waits for its users, stops it */
 void ctx_detach(struct ctx *c);

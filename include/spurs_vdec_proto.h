@@ -22,7 +22,7 @@
  * Thread arguments, words of r3..r5:
  * r3 { codec, command queue, event queue, start parameter }
  * r4 { input ring EA, input ring size, output EA, slot size }
- * r5 { slot count, 0, 0, 0 }
+ * r5 { slot count, maximum width, maximum height, 0 }
  */
 #define VDEC_ARG_WORDS		12
 

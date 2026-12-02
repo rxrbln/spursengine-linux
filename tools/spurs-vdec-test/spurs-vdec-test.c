@@ -190,6 +190,24 @@ static void *rx(void *arg)
 	return NULL;
 }
 
+/* the first access unit gives the size: the card decoder needs no more */
+static int open_dec(struct spurs *s, struct spurs_vdec_config *cfg, const AVCodecParserContext *parser,
+		    pthread_t *th, struct timespec *t0)
+{
+	int ret;
+
+	cfg->max_width = parser->coded_width ? parser->coded_width : parser->width;
+	cfg->max_height = parser->coded_height ? parser->coded_height : parser->height;
+	ret = spurs_vdec_open(s, cfg, &dec);
+	if (ret) {
+		fprintf(stderr, "decoder open: %s\n", spurs_strerror(ret));
+		return ret;
+	}
+	pthread_create(th, NULL, rx, NULL);
+	clock_gettime(CLOCK_MONOTONIC, t0);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	struct spurs_vdec_config cfg = { 0 };
@@ -244,13 +262,6 @@ int main(int argc, char **argv)
 		perror("spurs_open");
 		return 1;
 	}
-	ret = spurs_vdec_open(s, &cfg, &dec);
-	if (ret) {
-		fprintf(stderr, "decoder open: %s\n", spurs_strerror(ret));
-		return 1;
-	}
-	pthread_create(&th, NULL, rx, NULL);
-	clock_gettime(CLOCK_MONOTONIC, &t0);
 
 	while (off < len) {
 		uint8_t *au;
@@ -260,6 +271,8 @@ int main(int argc, char **argv)
 		off += used;
 		if (!au_size)
 			continue;
+		if (!dec && open_dec(s, &cfg, parser, &th, &t0))
+			return 1;
 		pkt->data = au;
 		pkt->size = au_size;
 		pkt->pts = n;
@@ -276,12 +289,18 @@ int main(int argc, char **argv)
 
 		av_parser_parse2(parser, c, &au, &au_size, NULL, 0, AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0);
 		if (au_size) {
+			if (!dec && open_dec(s, &cfg, parser, &th, &t0))
+				return 1;
 			pkt->data = au;
 			pkt->size = au_size;
 			pkt->pts = n;
 			sw_decode(c, pkt, f);
 			spurs_vdec_feed(dec, au, au_size, n++, 1);
 		}
+	}
+	if (!dec) {
+		fprintf(stderr, "no access unit in the stream\n");
+		return 1;
 	}
 	sw_decode(c, NULL, f);
 	sw_finished();

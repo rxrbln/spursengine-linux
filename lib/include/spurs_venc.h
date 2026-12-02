@@ -65,6 +65,7 @@ struct spurs_venc_packet {
 	uint32_t completion[32];	/* the encoder's completion message */
 };
 
+/* the firmware runs one encoder (H.264 or MPEG-2) at a time: -EBUSY while another session encodes */
 int spurs_venc_open(struct spurs *s, const struct spurs_venc_config *cfg, struct spurs_venc **out);
 void spurs_venc_close(struct spurs_venc *e);
 

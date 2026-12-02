@@ -801,6 +801,9 @@ int spurs_venc_open(struct spurs *s, const struct spurs_venc_config *cfg, struct
 				    cfg->codec == SPURS_VENC_H264 ? SP3_RESOURCE_ENCH : SP3_RESOURCE_ENCM);
 		if (ret == 5)		/* this session holds a reservation already */
 			ret = 0;
+		/* another session holds this encoder, or the other one: the firmware runs one encoder */
+		if (ret == SP3_RC_TIMED_OUT)
+			ret = -EBUSY;
 	}
 	if (ret) {
 		venc_free(e);
@@ -822,6 +825,11 @@ int spurs_venc_open(struct spurs *s, const struct spurs_venc_config *cfg, struct
 	args[5] = e->nslots;
 	args[6] = e->out_ea;
 	args[7] = e->out_size;
+	/* the service for this size only: less card memory than 1920 x 1088 */
+	args[8] = (cfg->width + 15) & ~15u;
+	args[9] = (cfg->height + 31) & ~31u;
+	if (args[9] > 1088)
+		args[9] = 1088;
 	ret = spurs_program_run(s, &e->prog, args, VENC_ARG_WORDS, &e->thread);
 	if (ret)
 		goto err;

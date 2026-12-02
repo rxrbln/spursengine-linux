@@ -58,7 +58,7 @@ void *memset(void *d, int c, size_t n)
 
 static struct {
 	uint32_t codec, cmd_q, evt_q, start_param;
-	uint32_t in_ea, in_size, out_ea, slot_size, nslots;
+	uint32_t in_ea, in_size, out_ea, slot_size, nslots, max_w, max_h;
 } arg;
 
 static struct {
@@ -606,7 +606,8 @@ static uint32_t map(uint32_t name, uint32_t size, uint32_t align, uint32_t *ea)
 /* create the decoder service and map its buffers like Toshiba's programs */
 static int decoder_init(void)
 {
-	static const uint32_t create[5] = { 1920, 1080, 0x200000, 0x2000, 0x100000 };
+	/* the vendor programs create for 1920 x 1080; smaller maxima need less card memory */
+	const uint32_t create[5] = { arg.max_w, arg.max_h == 1088 ? 1080 : arg.max_h, 0x200000, 0x2000, 0x100000 };
 	uint32_t r[10], rc, ea, i;
 
 	sp3_pkt.w[0] = arg.codec == VDEC_CODEC_H264 ? SVC_DEC_H264 : SVC_DEC_MPEG2;
@@ -658,6 +659,8 @@ int main(vector unsigned int r3, vector unsigned int r4, vector unsigned int r5)
 	arg.in_size = spu_extract(r4, 1);
 	arg.out_ea = spu_extract(r4, 2);
 	arg.slot_size = spu_extract(r4, 3);
+	arg.max_w = spu_extract(r5, 1);
+	arg.max_h = spu_extract(r5, 2);
 	arg.nslots = spu_extract(r5, 0);
 
 	if ((arg.codec != VDEC_CODEC_H264 && arg.codec != VDEC_CODEC_MPEG2) || !arg.in_size ||

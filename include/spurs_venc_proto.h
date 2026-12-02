@@ -23,7 +23,7 @@
  * Thread arguments, words of r3..r5:
  * r3 { codec, command queue, event queue, input memory EA }
  * r4 { slot size, slot count, output ring EA, output ring size }
- * r5 { 0, 0, 0, 0 }
+ * r5 { coded width, coded height (service size), 0, 0 }
  * The input memory starts with the parameter area, the slots follow it.
  */
 #define VENC_ARG_WORDS		12

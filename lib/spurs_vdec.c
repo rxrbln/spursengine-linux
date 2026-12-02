@@ -27,6 +27,7 @@ struct spurs_vdec {
 	struct spurs_program prog;
 	uint32_t thread, cmd_q, evt_q;
 	uint32_t warned;	/* decoder warning codes reported */
+	uint32_t max_w, max_h;		/* largest picture: service and slot size */
 	uint32_t in_mem, in_ea, in_size, out_mem, out_ea, slot_size, nslots;
 
 	pthread_t rx;
@@ -258,6 +259,8 @@ int spurs_vdec_open(struct spurs *s, const struct spurs_vdec_config *cfg, struct
 		return ret;
 	ret = spurs_reserve(s, 0, 1000, 1,
 			    cfg->codec == SPURS_VDEC_H264 ? SP3_RESOURCE_VIP : SP3_RESOURCE_VDEC);
+	if (ret == SP3_RC_TIMED_OUT)	/* another session holds the decoder */
+		return -EBUSY;
 	if (ret && ret != 5)		/* 5: this session holds a reservation already */
 		return ret;
 
@@ -268,8 +271,11 @@ int spurs_vdec_open(struct spurs *s, const struct spurs_vdec_config *cfg, struct
 	d->codec = cfg->codec;
 	d->in_size = cfg->input_size ? (cfg->input_size + VDEC_ALIGN - 1) & ~(VDEC_ALIGN - 1) : 4 << 20;
 	d->nslots = cfg->slots ? cfg->slots : 4;
-	/* 1920 x 1088 NV12, the decoder's maximum */
-	d->slot_size = 1920 * 1088 * 3 / 2;
+	d->max_w = cfg->max_width && cfg->max_width < 1920 ? (cfg->max_width + 15) & ~15u : 1920;
+	d->max_h = cfg->max_height && cfg->max_height < 1088 ? (cfg->max_height + 15) & ~15u : 1088;
+	/* NV12 with the program's pitch (128-byte rows) */
+	d->slot_size = (d->max_w + VDEC_ALIGN - 1) / VDEC_ALIGN * VDEC_ALIGN * d->max_h * 3 / 2;
+	d->slot_size = (d->slot_size + VDEC_ALIGN - 1) & ~(VDEC_ALIGN - 1);
 	pthread_mutex_init(&d->lock, NULL);
 	{
 		pthread_condattr_t ca;
@@ -301,6 +307,8 @@ int spurs_vdec_open(struct spurs *s, const struct spurs_vdec_config *cfg, struct
 	args[6] = d->out_ea;
 	args[7] = d->slot_size;
 	args[8] = d->nslots;
+	args[9] = d->max_w;
+	args[10] = d->max_h;
 	ret = spurs_program_run(s, &d->prog, args, VDEC_ARG_WORDS, &d->thread);
 	if (ret)
 		goto err;

@@ -62,7 +62,7 @@ void *memset(void *d, int c, size_t n)
 
 static struct {
 	uint32_t codec, cmd_q, evt_q, in_ea;
-	uint32_t slot_size, nslots, out_ea, out_size;
+	uint32_t slot_size, nslots, out_ea, out_size, max_w, max_h;
 } arg;
 
 static struct {
@@ -667,7 +667,7 @@ static void unmap(uint32_t ea)
 /* create the encoder service and map its memories like Toshiba's programs */
 static int encoder_init(void)
 {
-	static const uint32_t create[7] = { 1920, 1088, 0x200000, 0, 0, 6, 6 };
+	const uint32_t create[7] = { arg.max_w, arg.max_h, 0x200000, 0, 0, 6, 6 };
 	uint32_t r[17], rc, i;
 
 	enc.svc = arg.codec == VENC_CODEC_H264 ? SVC_ENC_H264 : SVC_ENC_MPEG2;
@@ -737,6 +737,8 @@ int main(vector unsigned int r3, vector unsigned int r4, vector unsigned int r5)
 	arg.nslots = spu_extract(r4, 1);
 	arg.out_ea = spu_extract(r4, 2);
 	arg.out_size = spu_extract(r4, 3);
+	arg.max_w = spu_extract(r5, 0);
+	arg.max_h = spu_extract(r5, 1);
 	(void)r5;
 
 	if ((arg.codec != VENC_CODEC_H264 && arg.codec != VENC_CODEC_MPEG2) || !arg.out_size || !arg.slot_size ||

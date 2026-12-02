@@ -520,7 +520,7 @@ static VAStatus open_encoder(struct enc *c, const struct spurs_venc_config *cfg)
 	if (ret) {
 		fprintf(stderr, "spurs_drv_video: no encoder for %ux%u: %s\n", cfg->width, cfg->height,
 			spurs_strerror(ret));
-		return ret == SP3_RC_RESOURCE_NOT_AVAILABLE ? VA_STATUS_ERROR_HW_BUSY :
+		return ret == SP3_RC_RESOURCE_NOT_AVAILABLE || ret == -EBUSY ? VA_STATUS_ERROR_HW_BUSY :
 		       ret == -EINVAL ? VA_STATUS_ERROR_INVALID_PARAMETER : VA_STATUS_ERROR_OPERATION_FAILED;
 	}
 	c->cfg = *cfg;

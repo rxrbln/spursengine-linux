@@ -39,8 +39,14 @@ struct spurs_vdec_config {
 	uint32_t input_size;		/* card input ring, 0 = 4 MiB */
 	uint32_t slots;			/* card output pictures, 0 = 4 */
 	int start_any_i;		/* H.264: start at any I picture, not only IDR / recovery point */
+	/* largest picture the stream may have, 0 = 1920 x 1088: sizes the decoder service and the slots */
+	uint32_t max_width, max_height;
 };
 
+/*
+ * One stream per decoder unit (H.264 / MPEG-2) on the card: -EBUSY when another session has it.
+ * Card memory limits the streams too: size the decoder with max_width / max_height.
+ */
 int spurs_vdec_open(struct spurs *s, const struct spurs_vdec_config *cfg, struct spurs_vdec **out);
 void spurs_vdec_close(struct spurs_vdec *d);
 
