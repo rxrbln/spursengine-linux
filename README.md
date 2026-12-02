@@ -327,7 +327,7 @@ tests, `make decoders` FFmpeg and dav1d with their SPE jobs sent to the card
 
     ./mbox-test spu_offload.elf spu_wave.elf
     ./atomic-test atomic_spu.elf        # lock lines, host coherence
-    ./ls-limit atomic_spu.elf           # largest image the loader starts
+    ./ls-limit args_spu.elf             # largest image the loader starts
     PS3_SPU_DIR=card PS3_SPES=4 ./ffmpeg-check.sh ./ffmpeg-card stream...
     PS3_SPU_DIR=. ./dav1d-check.sh ./dav1d-card stream.ivf...
 

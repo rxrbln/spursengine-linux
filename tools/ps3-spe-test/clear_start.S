@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
  * Start of programs whose .bss reaches into the runtime loader's local
- * store (0x3c050 up): the loader clears up to 0x3c000 (elf-trim), this the
+ * store (0x3c040 up): the loader clears up to 0x3c000 (elf-trim), this the
  * rest, then newlib's _start with the arguments in r3..r6.
  *
  * Copyright © 2026, René Rebe <rene@exactco.de>

@@ -20,7 +20,7 @@ comma	:= ,
 LIBS	:= $(LIB) -lstdc++ -ldl -lm -pthread
 TOOLS	:= $(addprefix $(O)/,mbox-test atomic-test ls-limit ps3-run)
 
-all: $(TOOLS) $(O)/atomic_spu.elf $(O)/card/h264_spu
+all: $(TOOLS) $(O)/atomic_spu.elf $(O)/args_spu.elf $(O)/card/h264_spu
 
 # FFmpeg and dav1d with the SPE jobs on the card
 decoders: $(O)/ffmpeg/ffmpeg $(O)/dav1d/tools/dav1d
@@ -36,6 +36,10 @@ $(O)/atomic_spu.elf: atomic_spu.c $(TOP)/spu/spu_start.S $(TOP)/spu/spu.ld
 	@mkdir -p $(O)
 	$(SPU)gcc -O2 -Wall -ffreestanding -nostdlib -nostartfiles -I$(DAV1D)/src/spe -T $(TOP)/spu/spu.ld \
 		-o $@ $(TOP)/spu/spu_start.S atomic_spu.c
+
+$(O)/args_spu.elf: args_spu.c args_start.S $(TOP)/spu/spu.ld
+	@mkdir -p $(O)
+	$(SPU)gcc -O2 -Wall -ffreestanding -nostdlib -nostartfiles -T $(TOP)/spu/spu.ld -o $@ args_start.S args_spu.c
 
 $(O)/elf-trim: elf-trim.cpp
 	@mkdir -p $(O)

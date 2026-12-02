@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * The largest local store image (PT_LOAD end) the runtime's loader starts:
- * a small program with its .bss grown.
+ * The largest local store image (PT_LOAD end) the runtime's loader starts,
+ * and the largest one whose start arguments arrive: args_spu with its .bss
+ * grown.
  *
  * Copyright © 2026, René Rebe <rene@exactco.de>
  */
@@ -22,8 +23,10 @@ static std::vector<uint8_t> load(const char *path)
 	return v;
 }
 
-/* the image's last PT_LOAD ends at end: does the program run? (it ends on a 0 count) */
-static bool runs(Card &c, std::vector<uint8_t> e, uint32_t end, struct spurs_stop &st)
+enum { FAILS, NO_ARGS, RUNS };
+
+/* the image's last PT_LOAD ends at end */
+static int runs(Card &c, std::vector<uint8_t> e, uint32_t end, struct spurs_stop &st)
 {
 	const uint32_t phoff = spurs_be32(&e[28]);
 	const unsigned int n = e[44] << 8 | e[45];
@@ -38,40 +41,43 @@ static bool runs(Card &c, std::vector<uint8_t> e, uint32_t end, struct spurs_sto
 		throw std::runtime_error("no PT_LOAD");
 	spurs_put_be32(last + 20, end - spurs_be32(last + 8));
 
-	Buf line(c, 128);
-	const uint32_t a[12] = { 0, 1, 0, 0, 0, line.ea, 0, 0, 0, 1, 0, 0 };
+	const uint32_t a[12] = { 0, 1, 0, 0, 0, 0x12345678, 0, 0, 0, 0x9abcdef0, 0, 0 };
 
 	check(spurs_program_load(c.s, e.data(), e.size(), &p), "load");
 	check(spurs_program_run(c.s, &p, a, 12, &t), "run");
 	check(spurs_thread_wait(c.s, t, &st), "wait");
 	spurs_thread_delete(c.s, t);
 	spurs_program_unload(c.s, &p);
-	return st.reason == SP3_STOP_APP_EXIT && st.spu_status >> 16 == 0x2000;
+	if (st.reason != SP3_STOP_APP_EXIT)
+		return FAILS;
+	return st.spu_status >> 16 == 0x2000 ? RUNS : NO_ARGS;
 }
 
 int main(int argc, char **argv)
 {
 	if (argc != 2)
-		return fprintf(stderr, "ls-limit atomic_spu.elf\n"), 2;
+		return fprintf(stderr, "ls-limit args_spu.elf\n"), 2;
 	try {
 		Card c;
 		const std::vector<uint8_t> e = load(argv[1]);
 		struct spurs_stop st;
-		uint32_t ok = 0x10000, bad = 0x40000;
 
-		if (!runs(c, e, ok, st))
+		if (runs(c, e, 0x10000, st) != RUNS)
 			return printf("the program does not run: reason %u\n", st.reason), 1;
-		while (bad - ok > 16) {
-			const uint32_t mid = ((ok + bad) / 2) & ~15u;
+		for (int want = RUNS; want > FAILS; want--) {
+			uint32_t ok = 0x10000, bad = 0x40000, reason = 0, npc = 0;
 
-			if (runs(c, e, mid, st)) {
-				ok = mid;
-			} else {
-				bad = mid;
-				printf("end %05x: reason %u status %08x npc %05x\n", mid, st.reason, st.spu_status, st.npc);
+			while (bad - ok > 16) {
+				const uint32_t mid = ((ok + bad) / 2) & ~15u;
+
+				if (runs(c, e, mid, st) >= want)
+					ok = mid;
+				else
+					bad = mid, reason = st.reason, npc = st.npc;
 			}
+			printf("%s: image end up to %05x, not %05x (reason %u npc %05x)\n",
+			       want == RUNS ? "starts with its arguments" : "starts", ok, bad, reason, npc);
 		}
-		printf("largest image end %05x, first failing %05x\n", ok, bad);
 	} catch (const std::exception &x) {
 		printf("failed: %s\n", x.what());
 		return 1;
