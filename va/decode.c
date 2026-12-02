@@ -740,6 +740,15 @@ static VAStatus build_mpeg2(struct ctx *c, struct picinfo *pi)
 		memcpy(c->dec_non_intra, c->non_intra, 64);
 	}
 	put_slices(c);
+	{
+		/*
+		 * The decoder ends a picture only at the next start code, so a picture synced before the next
+		 * is fed would stall: a user_data start code ends it now (skipped, decoder warning 0x4).
+		 */
+		static const uint8_t ud[4] = { 0, 0, 1, 0xb2 };
+
+		bytes_put(&c->au, ud, sizeof(ud));
+	}
 	return c->au.err ? VA_STATUS_ERROR_ALLOCATION_FAILED : VA_STATUS_SUCCESS;
 }
 

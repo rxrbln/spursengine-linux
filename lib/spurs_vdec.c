@@ -26,6 +26,7 @@ struct spurs_vdec {
 	int codec;
 	struct spurs_program prog;
 	uint32_t thread, cmd_q, evt_q;
+	uint32_t warned;	/* decoder warning codes reported */
 	uint32_t in_mem, in_ea, in_size, out_mem, out_ea, slot_size, nslots;
 
 	pthread_t rx;
@@ -150,8 +151,11 @@ static void *rx_thread(void *arg)
 			d->ends++;
 			break;
 		case VDEC_EVT_STATUS:
-			if (spurs_be32(m + 4) == 2)
+			/* each warning code once per decoder */
+			if (spurs_be32(m + 4) == 2 && !(d->warned & spurs_be32(m + 8))) {
+				d->warned |= spurs_be32(m + 8);
 				fprintf(stderr, "libspurs: decoder warning %#x\n", spurs_be32(m + 8));
+			}
 			break;
 		case VDEC_EVT_VERSION:
 			d->version = (uint64_t)spurs_be32(m + 4) << 32 | spurs_be32(m + 8);
