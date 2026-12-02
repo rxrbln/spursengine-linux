@@ -25,6 +25,8 @@ check: spurs-venc-test
 	./spurs-venc-test -s 720x576 -n 30 -b 4000 -P 30 h264
 	./spurs-venc-test -s 720x576 -n 30 -b 6000 -P 30 mpeg2
 	./spurs-venc-test -I -s 720x576 -n 30 -b 4000 -P 30 h264
+	./spurs-venc-test -I -I -s 720x576 -n 30 -b 4000 -P 30 h264
+	./spurs-venc-test -I -I -B 0 -s 720x576 -n 30 -b 6000 -P 30 h264
 	./spurs-venc-test -I -s 720x576 -n 30 -b 6000 -P 30 mpeg2
 
 .PHONY: check

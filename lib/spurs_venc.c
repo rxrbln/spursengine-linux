@@ -13,6 +13,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "h264_bff.h"
 #include "spurs_venc.h"
 #include "spurs_venc_proto.h"
 
@@ -37,6 +38,8 @@ struct spurs_venc {
 	/* slot geometry */
 	uint32_t coded_w, coded_h, mb_h, y_pitch, c_pitch, cb_off, cr_off;
 	uint8_t par[VENC_PAR_SIZE];
+	int bff_rewrite;		/* coded top field first, see h264_bff.c */
+	struct h264_bff bff;
 	uint8_t *stage;
 
 	pthread_t rx;
@@ -183,6 +186,7 @@ static int build_h264(struct spurs_venc *e, uint8_t *p, uint8_t *fsi, uint32_t f
 	const struct spurs_venc_config *c = &e->cfg;
 	const int il = c->interlaced, profile = c->profile ? c->profile : 100;
 	const int cabac = profile != 66 && !c->cavlc;
+	const int bff = il && c->bottom_field_first && !e->bff_rewrite;
 	uint32_t mbs = (e->coded_w / 16) * (e->coded_h / 16), mbps, cpb, units, scale, i, crop_y;
 	int level = c->level;
 
@@ -216,7 +220,7 @@ static int build_h264(struct spurs_venc *e, uint8_t *p, uint8_t *fsi, uint32_t f
 
 	put(p, 0x00, c->vbr);
 	put(p, 0x04, il);
-	put(p, 0x08, il && c->bottom_field_first);
+	put(p, 0x08, bff);
 	put(p, 0x0c, e->coded_w);
 	put(p, 0x10, il);
 	put(p, 0x18, e->coded_h);
@@ -266,7 +270,7 @@ static int build_h264(struct spurs_venc *e, uint8_t *p, uint8_t *fsi, uint32_t f
 	put(p, 0x12c, 1);
 	put(p, 0x130, units);
 	put(p, 0x134, scale);
-	put(p, 0x138, 1);
+	put(p, 0x138, !e->bff_rewrite);	/* HRD: its output delays do not fit the rewritten order */
 	put(p, 0x144, 1);
 	put(p, 0x148, 1);		/* bitstream restriction: the leading B pictures need the reorder depth */
 	put(p, 0x14c, 1);
@@ -277,7 +281,7 @@ static int build_h264(struct spurs_venc *e, uint8_t *p, uint8_t *fsi, uint32_t f
 	put(p, 0x160, c->bframes ? 1 : 0);
 	put(p, 0x164, c->bframes || il ? 2 : 1);	/* = max_num_ref_frames the encoder writes */
 	put(p, 0x168, 1);
-	put(p, 0x16c, 1);		/* buffering period SEI */
+	put(p, 0x16c, !e->bff_rewrite);	/* buffering period SEI */
 	put(p, 0x170, 1);		/* picture timing SEI */
 	put(p, 0x17c, 1);
 	put(p, 0x1c0, 1);		/* access unit delimiters */
@@ -294,7 +298,7 @@ static int build_h264(struct spurs_venc *e, uint8_t *p, uint8_t *fsi, uint32_t f
 	put(fsi, 0x04, (uint32_t)((uint64_t)max * 1000 / 1024));
 	put(fsi, 0x18, 5);
 	put(fsi, 0x1c, 200);
-	put(fsi, 0x3c, il ? (c->bottom_field_first ? 2 : 1) : 0);
+	put(fsi, 0x3c, il ? (bff ? 2 : 1) : 0);
 	put(fsi, 0x90, 1);
 	return 0x100;
 }
@@ -433,9 +437,10 @@ static int check_config(struct spurs_venc *e)
 	if (c->interlaced && c->codec == SPURS_VENC_H264) {
 		e->mb_h = (c->height / 2 + 15) / 16;
 		e->coded_h = 32 * e->mb_h;
-		/* below 10 rows, or bottom first without B pictures: damaged pictures (measured) */
-		if (c->height % 4 || e->mb_h < 10 || (c->bottom_field_first && !c->bframes))
+		/* below 10 rows: damaged pictures (measured) */
+		if (c->height % 4 || e->mb_h < 10)
 			return -EINVAL;
+		e->bff_rewrite = c->bottom_field_first && !c->bframes;
 	} else {
 		e->coded_h = (c->height + 15) & ~15u;
 		e->mb_h = e->coded_h / 16;
@@ -593,6 +598,8 @@ static void packet_event(struct spurs_venc *e, const uint8_t *m, uint8_t **bounc
 	}
 	if (!ret)
 		ret = send_cmd(e, VENC_CMD_CONSUMED, spurs_be32(m + 24));
+	if (!ret && e->bff_rewrite && p.size)
+		ret = h264_bff_rewrite(&e->bff, &p.data, &p.size, &p.field_size);
 	if (!ret)
 		classify(e, &p);
 

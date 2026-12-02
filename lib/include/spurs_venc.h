@@ -43,8 +43,8 @@ struct spurs_venc_config {
 	int closed_gop;			/* MPEG-2 */
 	int intra_dc_precision;		/* MPEG-2: 0..2 = 8..10 bit */
 	/*
-	 * H.264 field pictures (height a multiple of 4, above 288; bottom field first needs
-	 * B pictures), MPEG-2 interlaced frame pictures (an even number of macroblock rows)
+	 * H.264 field pictures (height a multiple of 4, above 288; bottom field first without
+	 * B pictures is coded top field first, displayed bottom first), MPEG-2 interlaced frame pictures (an even number of macroblock rows)
 	 */
 	int interlaced;
 	int bottom_field_first;

@@ -12,7 +12,8 @@
  * the next picture starts a new one with an IDR picture.
  * Interlaced H.264 is coded as field pairs. The surface holds both fields:
  * the client's first field picture has the frame encoded, the second one
- * only names the coded buffer for its half.
+ * only names the coded buffer for its half. The buffers are in coding order,
+ * with bottom field first display that is the top field, then the bottom one.
  *
  * Copyright © 2026, René Rebe <rene@exactco.de>
  */

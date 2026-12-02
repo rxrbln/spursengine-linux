@@ -164,12 +164,18 @@ Measured on an MHX-C1 (`tools/spurs-venc-test`, decoded with libavcodec):
   pictures/s, 720x576 180 / 161 pictures/s, about 300000 macroblocks/s.
 - The encoders need at least 4 pictures per stream; shorter streams end
   without output. The H.264 encoder writes no 8x8 transform.
-- Interlaced limits of the firmware, refused with -EINVAL: H.264 bottom
-  field first without B pictures (the decoded pictures drift from the source
-  until the next I picture, 27 instead of 35 dB; correct with B pictures),
-  H.264 below 10 macroblock rows per field (288 lines and less: damaged
-  pictures), MPEG-2 with an odd number of macroblock rows (240, 720 lines:
-  status 0x10, no output). H.264 heights are multiples of 4 (cropping unit).
+- Interlaced limits of the firmware, refused with -EINVAL: H.264 below 10
+  macroblock rows per field (288 lines and less: damaged pictures), MPEG-2
+  with an odd number of macroblock rows (240, 720 lines: status 0x10, no
+  output). H.264 heights are multiples of 4 (cropping unit).
+- H.264 bottom field first without B pictures: the firmware's own mode
+  drifts from the source until the next I picture (27 instead of 35 dB), so
+  it codes top field first and `lib/h264_bff.c` rewrites the picture order
+  counts in the slice headers: the bottom field's is one below the top
+  field's of its frame, the display order is bottom, top. Same quality as top
+  field first. These streams carry no HRD parameters and no buffering period
+  SEI, whose output delays would contradict the new order. With B pictures
+  the firmware's mode is right and used.
 
 `make -C tools/spurs-venc-test check` runs both codecs at CIF and 720x576,
 progressive and interlaced, on the card.
@@ -234,8 +240,11 @@ then disables B frames) and one slice.
   field (same input surface, TOP_FIELD / BOTTOM_FIELD in CurrPic) the first
   one has the whole frame encoded and each gets its own field. MBAFF is
   refused. MPEG-2 with progressive_sequence 0 gives interlaced frame
-  pictures, the order from top_field_first. H.264 bottom field first is
-  refused: clients code no B pictures, see the limits above. FFmpeg's VA-API
+  pictures, the order from top_field_first. H.264 bottom field first
+  (CurrPic: BottomFieldOrderCnt below TopFieldOrderCnt, or the first field
+  picture a bottom one) is coded top field first as above: the coded buffers
+  of a picture per field are in coding order, the first holds the top field,
+  so they belong into the stream in submission order. FFmpeg's VA-API
   encoders are progressive only; `va/test/va-enc-test` is a client for it.
 - One hardware stream per context, reopened when these parameters change.
   `vaEndPicture` copies the input surface to the card with a tag as PTS; a

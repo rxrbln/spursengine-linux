@@ -135,7 +135,8 @@ static int collect(VABufferID buf, AVPacket *pkt)
 
 static void finish(const struct pic *p)
 {
-	const int first = bff ? AV_PICTURE_STRUCTURE_BOTTOM_FIELD : AV_PICTURE_STRUCTURE_TOP_FIELD;
+	/* coded top field first in either display order */
+	const int first = AV_PICTURE_STRUCTURE_TOP_FIELD;
 	AVPacket *pkt = av_packet_alloc();
 	int s = collect(p->coded[0], pkt);
 

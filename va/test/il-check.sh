@@ -22,6 +22,8 @@ for s in 720x480 720x576 1440x1080 1920x1080; do
 	t -s $s h264 prog tff
 	t -s $s h264 frame tff
 	t -s $s h264 field tff
+	t -s $s h264 frame bff
+	t -s $s h264 field bff
 	t -s $s mpeg2 prog tff
 	t -s $s mpeg2 frame tff
 	t -s $s mpeg2 frame bff
@@ -32,15 +34,15 @@ t -s 352x288 mpeg2 frame bff
 for d in 0 1; do
 	t -n 8 -d $d h264 frame tff
 	t -n 8 -d $d h264 field tff
+	t -n 8 -d $d h264 field bff
 	t -n 8 -d $d mpeg2 frame bff
 done
 for n in 1 2 5; do
 	t -n $n h264 field tff
+	t -n $n h264 frame bff
 	t -n $n mpeg2 frame tff
 done
 # what the encoder firmware does not code correctly is refused
-t -x h264 frame bff
-t -x h264 field bff
 t -x -s 352x288 h264 frame tff
 t -x -s 1280x720 mpeg2 frame tff
 [ $fail = 0 ] && echo "all ok"
