@@ -36,6 +36,12 @@ repository (`docs/hardware.md`, `boot.md`, `host-protocol.md`, `runtime.md`,
   (mailbox 3) and trace (mailbox 6) in the kernel log, firmware panic and
   heartbeat watchdog, suspend with `SP3_SC_ENTER_D3` and the D3hot
   handshake.
+- Power: an open session keeps the card up; `d3_delay` ms (default
+  120000, 0 = never) after the last close the firmware is stopped and the
+  card goes to D3hot (runtime PM, like the Windows driver's S0 idle).
+  libspurs boots a halted card when it connects (after loading, resume or
+  power-down; about 0.7 s); only a forced reboot needs `CAP_SYS_ADMIN`.
+  The SPEs run at the full 1.5 GHz (`GET_FREQUENCY` setting 1).
 - `/dev/spursN` ioctls (`include/uapi/linux/spurs.h`): `INFO`, `STATE`,
   `BOOT`, `SESSION_ID`, `CMD` (SP3 command, Toshiba's 0x3a8-byte layout),
   `XFER` (data transfer, 0x3b8-byte layout), `WAIT_EVENT`, `SET_EVENT`.
@@ -46,7 +52,7 @@ Build: `make -C driver KDIR=<prepared kernel build directory>`.
 Module parameters mirror Toshiba's driver: `firmware`, `boot_timeout`
 (ms), `reset_phase`, `clk_mode` / `clk_mode_limit` (SPE clock divisors),
 `cg_disable` / `cg_delay`, `wdt_disable`, `pci_inorder`, `gpio_d3hot`,
-`xdr_test`, `sp3_info`, `wdt_api_switch`, `msi`.
+`xdr_test`, `sp3_info`, `wdt_api_switch`, `msi`, `d3_delay`.
 
 ## Bring-up tool
 
