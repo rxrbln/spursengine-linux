@@ -120,6 +120,16 @@ Measured on an MHX-C1 (`tools/spurs-venc-test`, decoded with libavcodec):
 `make -C tools/spurs-venc-test check` runs both codecs at CIF and 720x576,
 progressive and interlaced, on the card.
 
+## Several streams
+
+Measured on the MHX-C1: the H.264 and the MPEG-2 decoder and one encoder
+(H.264 or MPEG-2: the firmware runs one at a time) work at the same time,
+from any mix of processes and also through VA-API. A second stream on a
+taken unit fails at open with -EBUSY (VA_STATUS_ERROR_HW_BUSY). Card
+memory (116 MiB free) is the other limit: the decoder service is created
+for `spurs_vdec_config` max_width / max_height (the VA driver passes its
+context size), the encoder service for the coded size.
+
 ## VA-API driver
 
 `va/` (`make -C va`, `LIBVA_DRIVER_NAME=spurs LIBVA_DRIVERS_PATH=<repo>/va`):
