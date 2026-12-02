@@ -15,12 +15,13 @@ repository (`docs/hardware.md`, `boot.md`, `host-protocol.md`, `runtime.md`,
 |---|---|
 | `driver/` | kernel module `spurs.ko` (out of tree) |
 | `include/uapi/linux/spurs.h` | user interface: ioctls, command and transfer buffers |
-| `lib/` | libspurs: SP3 runtime access and hardware video decoding (`spurs.h`, `spurs_vdec.h`) |
-| `spu/` | SPU programs for the card runtime: `vdec/vdec.elf`, the decoder control program |
+| `lib/` | libspurs: SP3 runtime access, hardware video decoding and encoding (`spurs.h`, `spurs_vdec.h`, `spurs_venc.h`) |
+| `spu/` | SPU programs for the card runtime: `vdec/vdec.elf` and `venc/venc.elf`, the decoder and encoder control programs |
 | `va/` | VA-API driver `spurs_drv_video.so` (MPEG-2, H.264 decoding through libspurs) |
 | `sim/` | card simulator for testing without hardware (`SPURS_SIM=.../libspurs-sim.so`) |
 | `tools/spurs-bringup/` | card bring-up and test tool, with a minimal SPU test program |
 | `tools/spurs-vdec-test/` | decodes a stream on the card and compares every picture with libavcodec |
+| `tools/spurs-venc-test/` | encodes pictures on the card, decodes the stream with libavcodec, reports PSNR and bit rate |
 | `tools/winboot-trace/` | runs the Windows driver's firmware boot code against the real card, logs every register access |
 
 ## Driver
@@ -67,7 +68,8 @@ Order for a first card: `info` (answers MSI and BAR size), `boot`,
 
 ## libspurs
 
-`lib/` (`make -C lib`, needs the SPU toolchain for the embedded `vdec.elf`):
+`lib/` (`make -C lib`, needs the SPU toolchain for the embedded `vdec.elf`
+and `venc.elf`):
 
 - `spurs.h`: sessions, card memory (transfers of any size and alignment),
   queues, semaphores, wait multiple, SPE threads, system services, SPU
@@ -79,6 +81,46 @@ Order for a first card: `info` (answers MSI and BAR size), `boot`,
   input ring (one PES packet per access unit), converts each decoded
   picture from the decoder's tiled frame memory into an NV12 output slot
   and hands it to the host.
+- `spurs_venc.h`: MPEG-2 / H.264 encoding on the hardware encoders. The
+  host gives I420 or NV12 pictures with a PTS and gets elementary stream
+  packets (H.264 Annex B, MPEG-2 video) in coding order with PTS, DTS and
+  picture type. The library builds the encoder's init and frame side info
+  from the documented parameter block fields; `venc.elf` creates the
+  encoder service, converts each picture from a host-written input slot
+  into the encoder's macroblock format when the encoder asks for one and
+  copies the coded pictures into a host-read output ring.
+
+## Hardware encoding
+
+`spurs_venc_open` takes codec, size (320..1920 x 240..1088), picture rate,
+CBR / VBR with average and peak rate, GOP length, 0..2 B pictures, IDR
+interval, H.264 profile (Baseline, Main, High), level (or the smallest
+that fits), CABAC / CAVLC, MPEG-2 closed GOP and DC precision, interlaced
+coding (H.264 field pairs, MPEG-2 interlaced frame pictures, either field
+order) and the display aspect. Each flush ends a stream; the next
+`spurs_venc_encode` starts a new one once the last is out.
+
+Measured on an MHX-C1 (`tools/spurs-venc-test`, decoded with libavcodec):
+
+- Both codecs encode and decode correctly at CIF, 720x576, 720x480,
+  1280x720, 1440x1080, 1920x1080 (H.264 also cropped sizes such as
+  850x480 and 1912x1080; MPEG-2 widths are multiples of 16), progressive
+  and interlaced, I420 and NV12 input, several streams per open.
+- Rate control over 20 s of a hard source (mandelbrot zoom with temporal
+  noise, 720x576 25p): CBR 2000 / 4000 kbit/s give 2032 / 4023 (H.264) and
+  2007 / 4008 (MPEG-2); VBR 4000 / 8000 gives 4234 / 4053.
+- Quality on that source: 720x576 at 4 Mbit/s H.264 34.9 dB, MPEG-2 34.2
+  dB luma PSNR; 1920x1080 25p H.264 35.1 dB at 8 Mbit/s and 36.1 dB at 15,
+  MPEG-2 35.7 dB at 15 Mbit/s and 36.5 dB at 25.
+- Throughput (`-D`, no decoding): 1080p 39 (H.264) / 37 (MPEG-2)
+  pictures/s, 720x576 180 / 161 pictures/s, about 300000 macroblocks/s.
+- The encoders need at least 4 pictures per stream; shorter streams end
+  without output. The H.264 encoder writes no 8x8 transform.
+
+`SPURS_VENC_DEBUG=1` prints every encoder message and command,
+`SPURS_VENC_INIT_SI` / `SPURS_VENC_FRAME_SI` (`offset=value,...`) override
+side info words for experiments. `make -C tools/spurs-venc-test check` runs
+both codecs at CIF and 720x576 on the card.
 
 ## VA-API driver
 
@@ -123,7 +165,7 @@ frame memory positions are the documented ones.
 
 `make -C tools/spurs-vdec-test check` decodes progressive and interlaced
 MPEG-2 and H.264 streams (CIF to 1080p) through it and compares every
-picture with libavcodec.
+picture with libavcodec. The simulator has no encoder model.
 
 ## Windows boot trace
 
