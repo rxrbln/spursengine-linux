@@ -27,6 +27,10 @@ struct ref {
 
 static struct ref *refs;
 static unsigned int nrefs, refs_alloc;
+/* the card can be ahead of libavcodec: rx waits for the reference picture */
+static pthread_mutex_t refs_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t refs_cond = PTHREAD_COND_INITIALIZER;
+static int sw_done;
 static struct spurs_vdec *dec;
 static FILE *out;
 static unsigned int hw_pics, hw_ok, hw_close, hw_bad, hw_lost;
@@ -53,18 +57,13 @@ static void ref_frame(const AVFrame *f)
 {
 	unsigned int w = f->width, h = f->height, cw = (w + 1) / 2, ch = (h + 1) / 2, i, j;
 	uint8_t *uv = malloc(2 * cw * ch);
-	struct ref *r;
+	struct ref ref, *r = &ref;
 
 	for (i = 0; i < ch; i++)
 		for (j = 0; j < cw; j++) {
 			uv[i * 2 * cw + 2 * j] = f->data[1][i * f->linesize[1] + j];
 			uv[i * 2 * cw + 2 * j + 1] = f->data[2][i * f->linesize[2] + j];
 		}
-	if (nrefs == refs_alloc) {
-		refs_alloc = refs_alloc ? 2 * refs_alloc : 64;
-		refs = realloc(refs, refs_alloc * sizeof(*refs));
-	}
-	r = &refs[nrefs++];
 	r->pts = f->pts;
 	md5_nv12(r->md5, f->data[0], f->linesize[0], uv, 2 * cw, w, h);
 	r->size = (size_t)w * h + 2 * cw * ch;
@@ -75,6 +74,44 @@ static void ref_frame(const AVFrame *f)
 		memcpy(r->nv12 + (size_t)w * h, uv, 2 * cw * ch);
 	}
 	free(uv);
+	pthread_mutex_lock(&refs_lock);
+	if (nrefs == refs_alloc) {
+		refs_alloc = refs_alloc ? 2 * refs_alloc : 64;
+		refs = realloc(refs, refs_alloc * sizeof(*refs));
+	}
+	refs[nrefs++] = ref;
+	pthread_cond_broadcast(&refs_cond);
+	pthread_mutex_unlock(&refs_lock);
+}
+
+static void sw_finished(void)
+{
+	pthread_mutex_lock(&refs_lock);
+	sw_done = 1;
+	pthread_cond_broadcast(&refs_cond);
+	pthread_mutex_unlock(&refs_lock);
+}
+
+/* the reference picture with this PTS, once libavcodec has output it */
+static int find_ref(int64_t pts, struct ref *r)
+{
+	unsigned int i;
+	int found = 0;
+
+	pthread_mutex_lock(&refs_lock);
+	for (;;) {
+		for (i = 0; i < nrefs && refs[i].pts != pts; i++)
+			;
+		if (i < nrefs || sw_done)
+			break;
+		pthread_cond_wait(&refs_cond, &refs_lock);
+	}
+	if (i < nrefs) {
+		*r = refs[i];
+		found = 1;
+	}
+	pthread_mutex_unlock(&refs_lock);
+	return found;
 }
 
 static void sw_decode(AVCodecContext *c, AVPacket *pkt, AVFrame *f)
@@ -115,7 +152,8 @@ static void *rx(void *arg)
 	while ((ret = spurs_vdec_get_picture(dec, 60000, &p)) == 0) {
 		size_t y = (size_t)p.width * p.height, need = y + 2 * ((p.width + 1) / 2) * ((p.height + 1) / 2);
 		uint8_t md5[16];
-		unsigned int i;
+		struct ref r;
+		int found;
 
 		hw_pics++;
 		if (p.slot == ~0u) {
@@ -135,16 +173,15 @@ static void *rx(void *arg)
 		if (out)
 			fwrite(buf, 1, need, out);
 		md5_nv12(md5, buf, p.width, buf + y, 2 * ((p.width + 1) / 2), p.width, p.height);
-		for (i = 0; i < nrefs && refs[i].pts != (int64_t)p.pts; i++)
-			;
-		if (i < nrefs && !memcmp(md5, refs[i].md5, 16)) {
+		found = find_ref(p.pts, &r);
+		if (found && !memcmp(md5, r.md5, 16)) {
 			hw_ok++;
-		} else if (i < nrefs && refs[i].nv12 && refs[i].size == need && within_idct_tolerance(buf, refs[i].nv12, need)) {
+		} else if (found && r.nv12 && r.size == need && within_idct_tolerance(buf, r.nv12, need)) {
 			hw_close++;
 		} else {
 			hw_bad++;
 			fprintf(stderr, "picture pts %llu %ux%u: %s\n", (unsigned long long)p.pts, p.width,
-				p.height, i < nrefs ? "differs" : "no reference");
+				p.height, found ? "differs" : "no reference");
 		}
 	}
 	if (ret < 0)
@@ -247,6 +284,7 @@ int main(int argc, char **argv)
 		}
 	}
 	sw_decode(c, NULL, f);
+	sw_finished();
 	spurs_vdec_flush(dec);
 	pthread_join(th, NULL);
 	clock_gettime(CLOCK_MONOTONIC, &t1);
