@@ -84,7 +84,7 @@ static int spurs_fw_load(struct spurs_dev *d)
 		memcpy(d->fw_chunk[i].va, payload + off, n);
 		memset(e, 0, BOOT_DESC_SIZE);
 		put_unaligned_be32(off + n < size, e);
-		put_unaligned_be32(n, e + 4);
+		put_unaligned_be32(n, e + 0x14);
 		put_unaligned_be64(d->fw_chunk[i].bus, e + 8);
 		put_unaligned_be32(FW_CARD_BASE + off, e + 0x10);
 	}
