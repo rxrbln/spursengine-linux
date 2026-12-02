@@ -106,9 +106,9 @@ static int spurs_fw_to_window(struct spurs_dev *d, size_t off, u32 dst, size_t n
 	while (n) {
 		size_t c = min_t(size_t, n, FW_CHUNK - off % FW_CHUNK);
 
-		/* 32-bit stores into the SCP instruction memory, byte order kept */
-		__iowrite32_copy(d->mmio + BOOT_WINDOW + dst,
-				 d->fw_chunk[off / FW_CHUNK].va + off % FW_CHUNK, DIV_ROUND_UP(c, 4));
+		/* 64-bit stores like the Windows driver's memcpy, byte order kept */
+		__iowrite64_copy(d->mmio + BOOT_WINDOW + dst,
+				 d->fw_chunk[off / FW_CHUNK].va + off % FW_CHUNK, DIV_ROUND_UP(c, 8));
 		off += c;
 		dst += c;
 		n -= c;
