@@ -101,7 +101,7 @@ and `venc.elf`):
 `SPURS_VDEC_VC1` decodes the Advanced Profile up to 1920x1080 on the card's
 VC-1 service (the VIP unit, shared with the H.264 decoder: the other fails
 with -EBUSY). Simple and Main profile are not supported: Toshiba's manual
-excludes them, and they have no start codes for the decoder to find.
+excludes them (not tried: they have no start codes in the stream).
 
 Measured on an MHX-C1 with `spurs-vdec-test vc1`, every picture
 bit-identical to libavcodec (25 runs each): SMPTE 421M conformance streams
@@ -131,7 +131,7 @@ repository (`docs/codecs.md`, VC-1 decoder). Visible to a client:
 Through VA-API (`VAProfileVC1Advanced`, FFmpeg 9.0.2) the same streams are
 bit-identical. Clients which keep some pictures in flight (`-hwaccel_output_format
 vaapi -extra_hw_frames 8`, `hwdownload` in the filters) reach about 45 pictures/s at
-1440x576 and 25 at 1920x1080 including start-up and framemd5 / raw output; FFmpeg's
+1440x576 and 20 at 1920x1080 including start-up and raw output; FFmpeg's
 plain `-hwaccel vaapi` waits for each picture before it feeds the next and
 gets 17 and 10. VA-API does not pass POSTPROCFLAG: it is assumed 0 until a picture has a
 POSTPROC value, so a stream with the flag whose first pictures have POSTPROC 0

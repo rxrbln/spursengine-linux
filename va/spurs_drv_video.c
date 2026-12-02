@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * spurs_drv_video: VA-API driver for the SpursEngine's MPEG-2 and H.264
+ * spurs_drv_video: VA-API driver for the SpursEngine's MPEG-2, H.264 and VC-1
  * hardware decoders and encoders, through libspurs.
  *
  * Surfaces are NV12 in host memory (memfd, exported as DMABuf through
