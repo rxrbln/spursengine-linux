@@ -727,6 +727,7 @@ int main(vector unsigned int r3, vector unsigned int r4, vector unsigned int r5)
 	unsigned int src;
 	uint32_t len, rc;
 
+	spu_writech(SPU_WrDec, 0xffffffff);	/* stopped until written, delay() needs it */
 	memset(&st, 0, sizeof(st));
 	memset(&enc, 0, sizeof(enc));
 	arg.codec = spu_extract(r3, 0);
