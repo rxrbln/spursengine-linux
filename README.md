@@ -44,7 +44,8 @@ repository (`docs/hardware.md`, `boot.md`, `host-protocol.md`, `runtime.md`,
   The SPEs run at the full 1.5 GHz (`GET_FREQUENCY` setting 1).
 - `/dev/spursN` ioctls (`include/uapi/linux/spurs.h`): `INFO`, `STATE`,
   `BOOT`, `SESSION_ID`, `CMD` (SP3 command, Toshiba's 0x3a8-byte layout),
-  `XFER` (data transfer, 0x3b8-byte layout), `WAIT_EVENT`, `SET_EVENT`.
+  `XFER` (data transfer, 0x3b8-byte layout), `WAIT_EVENT`, `SET_EVENT`,
+  `RESUME` (wait on for a request a signal interrupted; libspurs does it).
 - debugfs `spurs/spursN`: registers, firmware state, negotiated ring sizes.
 
 Build: `make -C driver KDIR=<prepared kernel build directory>`.

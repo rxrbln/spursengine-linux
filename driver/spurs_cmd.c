@@ -77,7 +77,7 @@ void spurs_rings_reset(struct spurs_dev *d)
 
 static struct spurs_req *spurs_req_alloc(void)
 {
-	struct spurs_req *r = kzalloc(sizeof(*r), GFP_KERNEL);
+	struct spurs_req *r = kzalloc(sizeof(*r), GFP_KERNEL_ACCOUNT);
 
 	if (r) {
 		init_completion(&r->done);
@@ -123,7 +123,8 @@ static void spurs_req_finish(struct spurs_dev *d, struct spurs_req *r, int resul
 {
 	list_del_init(&r->node);
 	r->result = result;
-	if (result)
+	/* nobody may ever resume an interrupted one */
+	if (result || r->interrupted)
 		spurs_req_release(d, r);
 	if (r->abandoned)
 		spurs_req_free(d, r);
@@ -338,29 +339,27 @@ static void spurs_pkt_header(struct spurs_req *r, u16 op, u16 len)
 	put_unaligned_be16(len, r->pkt + PKT_DATA_SIZE);
 }
 
-/* wait for a submitted request; on a signal it stays owned by the device */
-static int spurs_req_wait(struct spurs_dev *d, struct spurs_req *r, long timeout)
+/*
+ * wait for a system command, also while exiting on a signal: a session
+ * close must reach the card; after a timeout the device owns the request
+ */
+static int spurs_sys_wait(struct spurs_dev *d, struct spurs_req *r)
 {
-	long t = timeout ? wait_for_completion_interruptible_timeout(&r->done, timeout)
-			 : wait_for_completion_interruptible(&r->done);
-
-	if (t > 0 || (!timeout && !t))
+	if (wait_for_completion_timeout(&r->done, SYS_CMD_TIMEOUT))
 		return 0;
 	mutex_lock(&d->lock);
 	if (completion_done(&r->done)) {
 		mutex_unlock(&d->lock);
 		return 0;
 	}
-	if (!r->sent) {
+	if (r->sent) {
+		r->abandoned = true;
+	} else {
 		list_del_init(&r->node);
 		spurs_req_free(d, r);
-		mutex_unlock(&d->lock);
-		return t ? (int)t : -ETIMEDOUT;
 	}
-	/* the card has it: never restart the command */
-	r->abandoned = true;
 	mutex_unlock(&d->lock);
-	return t ? -EINTR : -ETIMEDOUT;
+	return -ETIMEDOUT;
 }
 
 int spurs_sys_cmd(struct spurs_dev *d, u16 op, const void *data, u16 len, u16 *status)
@@ -389,7 +388,7 @@ int spurs_sys_cmd(struct spurs_dev *d, u16 op, const void *data, u16 len, u16 *s
 	spurs_dispatch(d);
 	mutex_unlock(&d->lock);
 
-	ret = spurs_req_wait(d, r, SYS_CMD_TIMEOUT);
+	ret = spurs_sys_wait(d, r);
 	if (ret)
 		return ret;
 	ret = r->result;
@@ -481,9 +480,18 @@ static int spurs_user_run(struct spurs_session *s, struct spurs_req *r, struct s
 	struct spurs_dev *d = s->dev;
 	int ret;
 
-	ret = spurs_req_wait(d, r, 0);
-	if (ret)
-		return ret;
+	if (wait_for_completion_interruptible(&r->done)) {
+		/* never restart the command: SPURS_IOC_RESUME waits on for it */
+		mutex_lock(&d->lock);
+		if (!completion_done(&r->done)) {
+			r->interrupted = true;
+			r->tid = task_pid_nr(current);
+			list_add(&r->intr_node, &s->interrupted);
+			mutex_unlock(&d->lock);
+			return -EINTR;
+		}
+		mutex_unlock(&d->lock);
+	}
 	ret = r->result;
 	if (!ret)
 		spurs_user_reply(s, r, c);
@@ -491,6 +499,23 @@ static int spurs_user_run(struct spurs_session *s, struct spurs_req *r, struct s
 	spurs_req_free(d, r);
 	mutex_unlock(&d->lock);
 	return ret;
+}
+
+int spurs_user_resume(struct spurs_session *s, struct spurs_cmd *c)
+{
+	struct spurs_dev *d = s->dev;
+	struct spurs_req *r;
+
+	mutex_lock(&d->lock);
+	list_for_each_entry(r, &s->interrupted, intr_node)
+		if (r->tid == task_pid_nr(current)) {
+			list_del_init(&r->intr_node);
+			r->interrupted = false;
+			mutex_unlock(&d->lock);
+			return spurs_user_run(s, r, c);
+		}
+	mutex_unlock(&d->lock);
+	return -ENOENT;
 }
 
 int spurs_user_cmd(struct spurs_session *s, struct spurs_cmd *c)
@@ -600,9 +625,10 @@ int spurs_user_xfer(struct spurs_session *s, struct spurs_xfer *x)
 	mutex_lock(&d->lock);
 	while ((r->tag = find_first_zero_bit(d->tag_used, d->n_tags)) >= d->n_tags) {
 		mutex_unlock(&d->lock);
-		ret = wait_event_interruptible(d->tag_wq,
+		/* not interruptible: -EINTR means that the card has the request */
+		ret = wait_event_state(d->tag_wq,
 			find_first_zero_bit(d->tag_used, d->n_tags) < d->n_tags ||
-			READ_ONCE(d->fw_state) != SPURS_FW_RUNNING);
+			READ_ONCE(d->fw_state) != SPURS_FW_RUNNING, TASK_KILLABLE | TASK_FREEZABLE);
 		mutex_lock(&d->lock);
 		if (ret || d->fw_state != SPURS_FW_RUNNING || d->dead) {
 			mutex_unlock(&d->lock);
@@ -646,6 +672,7 @@ struct spurs_session *spurs_session_open(struct spurs_dev *d)
 	s->dev = d;
 	s->sid = sid;
 	init_waitqueue_head(&s->event_wq);
+	INIT_LIST_HEAD(&s->interrupted);
 	mutex_lock(&d->lock);
 	list_add_tail(&s->node, &d->sessions);
 	mutex_unlock(&d->lock);
@@ -664,6 +691,21 @@ void spurs_session_close(struct spurs_session *s)
 	__be16 sid = cpu_to_be16(s->sid);
 	bool free_sid;
 	u16 status;
+
+	/* interrupted and never resumed: nobody waits for them any more */
+	mutex_lock(&d->lock);
+	list_for_each_entry_safe(r, n, &s->interrupted, intr_node) {
+		list_del_init(&r->intr_node);
+		if (completion_done(&r->done)) {
+			spurs_req_free(d, r);
+		} else if (!r->sent) {
+			list_del_init(&r->node);
+			spurs_req_free(d, r);
+		} else {
+			r->abandoned = true;
+		}
+	}
+	mutex_unlock(&d->lock);
 
 	/* the runtime drops the session's objects; answers to open requests may follow */
 	if (READ_ONCE(d->fw_state) == SPURS_FW_RUNNING && !READ_ONCE(d->dead)) {

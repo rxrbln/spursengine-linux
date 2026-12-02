@@ -125,6 +125,7 @@ struct spurs_session {
 	u32 event_bits;
 	wait_queue_head_t event_wq;
 	struct list_head node;
+	struct list_head interrupted;	/* requests a signal interrupted, newest first */
 };
 
 struct spurs_req {
@@ -137,6 +138,9 @@ struct spurs_req {
 	bool counted;			/* in sid_refs */
 	bool sent;
 	bool abandoned;
+	bool interrupted;		/* on the session's list for SPURS_IOC_RESUME */
+	pid_t tid;			/* by this thread */
+	struct list_head intr_node;
 	struct completion done;
 	/* data transfer */
 	int tag;
@@ -270,6 +274,7 @@ void spurs_fail_req(struct spurs_dev *d, struct spurs_req *r, int err);
 int spurs_sys_cmd(struct spurs_dev *d, u16 op, const void *data, u16 len, u16 *status);
 int spurs_user_cmd(struct spurs_session *s, struct spurs_cmd *cmd);
 int spurs_user_xfer(struct spurs_session *s, struct spurs_xfer *x);
+int spurs_user_resume(struct spurs_session *s, struct spurs_cmd *c);
 struct spurs_session *spurs_session_open(struct spurs_dev *d);
 void spurs_session_close(struct spurs_session *s);
 int spurs_wait_event(struct spurs_session *s, struct spurs_wait_event *w);

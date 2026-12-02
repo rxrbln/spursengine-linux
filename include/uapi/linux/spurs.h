@@ -95,5 +95,11 @@ struct spurs_wait_event {
 #define SPURS_IOC_XFER		_IOWR(SPURS_IOC_MAGIC, 5, struct spurs_xfer)
 #define SPURS_IOC_WAIT_EVENT	_IOWR(SPURS_IOC_MAGIC, 6, struct spurs_wait_event)
 #define SPURS_IOC_SET_EVENT	_IOW(SPURS_IOC_MAGIC, 7, __u32)
+/*
+ * After CMD or XFER returned -EINTR the card still has the request: do not
+ * send it again. RESUME waits on for the calling thread's last interrupted
+ * request and returns its reply; -ENOENT when there is none.
+ */
+#define SPURS_IOC_RESUME	_IOR(SPURS_IOC_MAGIC, 8, struct spurs_cmd)
 
 #endif

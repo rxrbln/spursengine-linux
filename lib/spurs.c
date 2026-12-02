@@ -29,7 +29,16 @@ struct spurs {
 
 static int dev_ioctl(void *ctx, unsigned long req, void *arg)
 {
-	return ioctl((int)(intptr_t)ctx, req, arg) ? -errno : 0;
+	int fd = (int)(intptr_t)ctx, ret = ioctl(fd, req, arg) ? -errno : 0;
+	struct spurs_cmd *c = req == SPURS_IOC_XFER ? &((struct spurs_xfer *)arg)->cmd : arg;
+
+	/* a signal does not take the request back from the card: wait on for its reply */
+	while (ret == -EINTR && (req == SPURS_IOC_CMD || req == SPURS_IOC_XFER)) {
+		ret = ioctl(fd, SPURS_IOC_RESUME, c) ? -errno : 0;
+		if (ret == -ENOTTY)
+			return -EINTR;
+	}
+	return ret;
 }
 
 static void dev_close(void *ctx)

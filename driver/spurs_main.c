@@ -343,6 +343,17 @@ static long spurs_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		kfree(x);
 		return ret;
 	}
+	case SPURS_IOC_RESUME: {
+		struct spurs_cmd *c = kzalloc(sizeof(*c), GFP_KERNEL);
+
+		if (!c)
+			return -ENOMEM;
+		ret = spurs_user_resume(s, c);
+		if (!ret && copy_to_user(up, c, sizeof(*c)))
+			ret = -EFAULT;
+		kfree(c);
+		return ret;
+	}
 	case SPURS_IOC_WAIT_EVENT: {
 		struct spurs_wait_event w;
 
