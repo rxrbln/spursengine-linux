@@ -338,25 +338,27 @@ block copy, neither CDEF nor loop restoration) are decoded on the host, the
 references move as needed.
 
 Identical to dav1d's C on eight streams (322x242 to 1920x1080, 64 and 128
-superblocks, 1 and 2 tile columns) with every block on the SPEs, four of them
-also with 2 and 3 SPEs. Every fifth frame forced to the host was identical with
-an earlier version, not repeated since. Decoding speed in frames
+superblocks, 1 and 2 tile columns) with every block on the SPEs, also with 2
+and 3 SPEs. With every fifth frame forced to the host as well. Decoding speed in frames
 per second, MHX-C1 in an FX-6100 box, one x86 thread of dav1d without assembly
 (298 frames, null muxer):
 
 | Stream | 4 SPEs | x86 core, C |
 |---|---|---|
-| svt_720p | 28.4 | 40.1 |
-| aom_720p (128x128) | 21.8 | 36.2 |
-| svt_1080p | 15.6 | 18.5 |
-| aom_1080p (128x128) | 14.3 | 19.3 |
+| svt_720p | 36.2 | 40.1 |
+| aom_720p (128x128) | 29.7 | 36.2 |
+| svt_1080p | 19.6 | 18.5 |
+| aom_1080p (128x128) | 17.0 | 19.3 |
 
-svt_720p needs about 34 ms of filters, 5 ms of deblocking, 32 ms of inter (28
-of it prediction, 2.5 inverse transforms) and 3 ms of intra reconstruction per
-frame, summed over the SPEs: each is busy for 18 to 20 of the 35 ms. The frames
-do not overlap. The coefficients go up as bitmaps and nonzero quadwords
-(svt_720p 546 instead of 1232 KB per frame), a row costs an upload and one ring
-command, and the planes are downloaded by a thread each. A card command takes
+Three frames are in flight (`--framedelay`, 1: 27.7, 21.4, 16.1 and 14.1 fps): the
+host is in the next frame's entropy while the SPEs finish the ones before. With
+damaged streams this reports and decodes errors like dav1d's frame threads, not
+like its single threaded mode. svt_720p needs about 34 ms of filters, 6 ms of
+deblocking, 34 ms of inter and 3 ms of intra reconstruction per frame, summed
+over the SPEs: each is busy for 19 to 20 of 28 ms. The coefficients go up as bitmaps and nonzero quadwords
+(svt_720p 546 instead of 1232 KB per frame), a row costs at most an upload and one ring
+command, queued rows go together, one thread polls the results, and the planes are
+downloaded by a thread each, rows that join in one transfer. A card command takes
 about 0.2 ms and commands of several threads overlap. Not tested:
 recovery after a card error. The build is 8 bit only (`-Dbitdepths=8`).
 

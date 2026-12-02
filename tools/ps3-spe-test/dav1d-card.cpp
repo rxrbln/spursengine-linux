@@ -79,6 +79,9 @@ struct Backend {
 	{
 		struct ir_frame k = *f;
 
+		/* the jobs run one by one: earlier frames are done */
+		for (auto &r : k.ref)
+			r.done = 0;
 		for (int i = 0; i < 3; i++) {
 			out.push_back(&plane(k.cur[i], i, k.stride[!!i], k.h));
 			k.cur[i] = out.back()->ea();
@@ -170,12 +173,13 @@ static void run(Backend &b, struct pf_spe_job *j)
 	b.progress->poke(128, need2, 32);
 	k.progress = b.progress->ea;
 	k.progress2 = j->progress2 ? b.progress->ea + 128 : 0;
+	k.done = 0;
 
 	sw(k.type), sw(k.need), sw(k.progress), sw(k.progress2), sw(k.need2);
 	swa(k.pic), swa(k.lpf), sw(k.cdef_map), swa(k.lr);
 	sw32(k.stride, k.lf_level);
 	swa(k.lf_level), sw(k.lf_mask), sw(k.lf_lut);
-	sw32(&k.lf_sby, k.pad);
+	sw32(&k.lf_sby, &k.done);
 	sw(k.status);
 
 	Buf jb(b.c, sizeof(k));
@@ -258,7 +262,7 @@ static void run_ir(Backend &b, struct ir_job *j)
 	b.rows->write(p.d.data(), p.d.size());
 	b.claim->poke(0, zero, 32);
 	b.launch(*b.rc, ea + at);
-	result(b, 2, at, offsetof(struct ir_job, status), &j->status, j->ticks, 4);
+	result(b, 2, at, offsetof(struct ir_job, status), &j->status, j->ticks, 5);
 
 	const uint32_t c[2] = { b.claim->peek(0), b.claim->peek(4) };
 

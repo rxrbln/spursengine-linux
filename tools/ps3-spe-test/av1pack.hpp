@@ -161,7 +161,7 @@ static inline void sw_frame(struct ir_frame &f)
 	swa(f.cur), swa(f.stride);
 	sw(f.w), sw(f.h), sw(f.bw), sw(f.bh);
 	for (auto &r : f.ref)
-		swa(r.data), swa(r.stride), sw(r.w), sw(r.h);
+		swa(r.data), swa(r.stride), sw(r.w), sw(r.h), sw(r.done);
 	for (auto &g : f.gmv)
 		sw_warp(g);
 }
