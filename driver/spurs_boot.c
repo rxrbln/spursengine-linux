@@ -293,7 +293,8 @@ int spurs_boot(struct spurs_dev *d, u32 flags)
 	}
 	mutex_unlock(&d->lock);
 
-	t = wait_event_interruptible_timeout(d->state_wq,
+	/* not interruptible: holding the SCP in the middle of a boot loses the PCI configuration */
+	t = wait_event_timeout(d->state_wq,
 		d->fw_state != SPURS_FW_BOOTING && d->fw_state != SPURS_FW_INITTING,
 		msecs_to_jiffies(spurs_boot_timeout));
 
@@ -302,7 +303,7 @@ int spurs_boot(struct spurs_dev *d, u32 flags)
 		ret = 0;
 		goto out;
 	}
-	ret = t < 0 ? t : !t ? -ETIMEDOUT : d->boot_result ?: -EIO;
+	ret = !t ? -ETIMEDOUT : d->boot_result ?: -EIO;
 	dev_err(dev, "boot failed (%d), state %u, boot status %08x %08x\n", ret, d->fw_state,
 		d->boot_status[0], d->boot_status[1]);
 	spurs_scp_hold(d);
