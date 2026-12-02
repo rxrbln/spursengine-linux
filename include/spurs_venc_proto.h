@@ -23,7 +23,7 @@
  * Thread arguments, words of r3..r5:
  * r3 { codec, command queue, event queue, input memory EA }
  * r4 { slot size, slot count, output ring EA, output ring size }
- * r5 { debug flags (1: VENC_EVT_TRACE), 0, 0, 0 }
+ * r5 { 0, 0, 0, 0 }
  * The input memory starts with the parameter area, the slots follow it.
  */
 #define VENC_ARG_WORDS		12
@@ -67,7 +67,6 @@
 #define VENC_EVT_STATUS		5	/* [1] [2] encoder status message words 3, 4 */
 #define VENC_EVT_VERSION	6	/* [1] [2] encoder firmware version */
 #define VENC_EVT_ERROR		7	/* [1] program error, [2] SP3 result or detail; the program ends */
-#define VENC_EVT_TRACE		8	/* [1] queue (0 messages, 1 errors, 2 sent command), +0x20 the message */
 #define VENC_EVT_HDR		0x20
 #define VENC_EVT_DATA		0x80	/* PACKET: the completion message, READY: the create reply */
 #define VENC_EVT_SIZE		(VENC_EVT_HDR + VENC_EVT_DATA)

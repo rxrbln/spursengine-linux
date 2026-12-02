@@ -18,11 +18,13 @@ clean:
 
 .PHONY: clean FORCE
 
-# on a host with the card: both codecs at CIF and 720x576, built-in pictures
+# on a host with the card: both codecs at CIF and 720x576, built-in pictures, average luma PSNR >= 30 dB
 check: spurs-venc-test
-	./spurs-venc-test -P 30 h264
-	./spurs-venc-test -P 30 mpeg2
-	./spurs-venc-test -s 720x576 -n 30 -P 30 h264
-	./spurs-venc-test -s 720x576 -n 30 -P 30 mpeg2
+	./spurs-venc-test -b 1000 -P 30 h264
+	./spurs-venc-test -b 2000 -P 30 mpeg2
+	./spurs-venc-test -s 720x576 -n 30 -b 4000 -P 30 h264
+	./spurs-venc-test -s 720x576 -n 30 -b 6000 -P 30 mpeg2
+	./spurs-venc-test -I -s 720x576 -n 30 -b 4000 -P 30 h264
+	./spurs-venc-test -I -s 720x576 -n 30 -b 6000 -P 30 mpeg2
 
 .PHONY: check

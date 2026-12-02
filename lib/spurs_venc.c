@@ -366,24 +366,6 @@ static int build_mpeg2(struct spurs_venc *e, uint8_t *p, uint8_t *fsi, uint32_t 
 	return VENC_FRAME_SI_MAX;
 }
 
-/* debug: SPURS_VENC_INIT_SI / SPURS_VENC_FRAME_SI = "offset=value,..." overrides side info words */
-static void override(uint8_t *p, size_t size, const char *env)
-{
-	const char *s = getenv(env);
-
-	while (s && *s) {
-		char *end;
-		unsigned long off = strtoul(s, &end, 0), v;
-
-		if (*end != '=')
-			break;
-		v = strtoul(end + 1, &end, 0);
-		if (off + 4 <= size && !(off & 3))
-			put(p, off, v);
-		s = *end == ',' ? end + 1 : end;
-	}
-}
-
 static int build_params(struct spurs_venc *e)
 {
 	struct spurs_venc_config *c = &e->cfg;
@@ -409,8 +391,6 @@ static int build_params(struct spurs_venc *e)
 						 build_mpeg2(e, p, fsi, r.mpeg2, avg, max);
 	if (fsi_size < 0)
 		return fsi_size;
-	override(p, VENC_INIT_SI_SIZE, "SPURS_VENC_INIT_SI");
-	override(fsi, fsi_size, "SPURS_VENC_FRAME_SI");
 	put(e->par, VENC_PAR_MB_W, e->coded_w / 16);
 	put(e->par, VENC_PAR_MB_H, e->mb_h);
 	put(e->par, VENC_PAR_FORMAT, c->format);
@@ -677,9 +657,6 @@ static void *rx_thread(void *arg)
 		case VENC_EVT_END:
 			e->ends++;
 			e->ends_rx++;
-			if (getenv("SPURS_VENC_DEBUG"))
-				fprintf(stderr, "libspurs: encoder end after %u pictures%s\n", spurs_be32(m + 4),
-					spurs_be32(m + 8) ? ", queues polled" : "");
 			break;
 		case VENC_EVT_STATUS:
 			e->nstatus++;
@@ -687,17 +664,6 @@ static void *rx_thread(void *arg)
 			fprintf(stderr, "libspurs: encoder status %#x %#x\n", spurs_be32(m + 4), spurs_be32(m + 8));
 			if (spurs_be32(m + 4) != 2)	/* 2: warning, as the decoders */
 				e->error = -EIO;
-			break;
-		case VENC_EVT_TRACE:
-			if (len >= VENC_EVT_SIZE) {
-				static const char *const q[3] = { "message", "error", "command" };
-				uint32_t n = spurs_be32(m + 12) / 4;
-
-				fprintf(stderr, "libspurs: encoder %s", q[spurs_be32(m + 4) % 3]);
-				for (i = 0; i < n && i < VENC_EVT_DATA / 4; i++)
-					fprintf(stderr, " %x", spurs_be32(m + VENC_EVT_HDR + 4 * i));
-				fprintf(stderr, "\n");
-			}
 			break;
 		case VENC_EVT_VERSION:
 			e->version = (uint64_t)spurs_be32(m + 4) << 32 | spurs_be32(m + 8);
@@ -856,7 +822,6 @@ int spurs_venc_open(struct spurs *s, const struct spurs_venc_config *cfg, struct
 	args[5] = e->nslots;
 	args[6] = e->out_ea;
 	args[7] = e->out_size;
-	args[8] = getenv("SPURS_VENC_DEBUG") ? 1 : 0;
 	ret = spurs_program_run(s, &e->prog, args, VENC_ARG_WORDS, &e->thread);
 	if (ret)
 		goto err;

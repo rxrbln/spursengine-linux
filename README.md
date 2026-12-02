@@ -117,10 +117,8 @@ Measured on an MHX-C1 (`tools/spurs-venc-test`, decoded with libavcodec):
 - The encoders need at least 4 pictures per stream; shorter streams end
   without output. The H.264 encoder writes no 8x8 transform.
 
-`SPURS_VENC_DEBUG=1` prints every encoder message and command,
-`SPURS_VENC_INIT_SI` / `SPURS_VENC_FRAME_SI` (`offset=value,...`) override
-side info words for experiments. `make -C tools/spurs-venc-test check` runs
-both codecs at CIF and 720x576 on the card.
+`make -C tools/spurs-venc-test check` runs both codecs at CIF and 720x576,
+progressive and interlaced, on the card.
 
 ## VA-API driver
 

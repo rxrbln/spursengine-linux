@@ -63,7 +63,6 @@ void *memset(void *d, int c, size_t n)
 static struct {
 	uint32_t codec, cmd_q, evt_q, in_ea;
 	uint32_t slot_size, nslots, out_ea, out_size;
-	uint32_t debug;
 } arg;
 
 static struct {
@@ -164,21 +163,6 @@ static void fail(uint32_t code, uint32_t rc)
 	st.quit = 1;
 }
 
-/* debug: every encoder message and command to the host, own buffer */
-static void trace(uint32_t q, const uint32_t *m, uint32_t len)
-{
-	static uint32_t t[VENC_EVT_SIZE / 4] __attribute__((aligned(16)));
-
-	if (!(arg.debug & 1))
-		return;
-	memset(t, 0, VENC_EVT_SIZE);
-	t[0] = VENC_EVT_TRACE;
-	t[1] = q;
-	t[3] = len;
-	memcpy(t + VENC_EVT_HDR / 4, m, len < VENC_EVT_DATA ? len : VENC_EVT_DATA);
-	queue_send(arg.evt_q, t, VENC_EVT_SIZE);
-}
-
 /* encoder commands start with { code, 1, service id } */
 static void enc_cmd(uint32_t code, const uint32_t *w, unsigned int n)
 {
@@ -189,7 +173,6 @@ static void enc_cmd(uint32_t code, const uint32_t *w, unsigned int n)
 	m[2] = enc.svc;
 	for (i = 0; i < n; i++)
 		m[3 + i] = w[i];
-	trace(2, m, 4 * (3 + n));
 	if (queue_send(enc.cmd_q, m, 4 * (3 + n)))
 		fail(VENC_ERR_QUEUE, code);
 }
@@ -754,7 +737,7 @@ int main(vector unsigned int r3, vector unsigned int r4, vector unsigned int r5)
 	arg.nslots = spu_extract(r4, 1);
 	arg.out_ea = spu_extract(r4, 2);
 	arg.out_size = spu_extract(r4, 3);
-	arg.debug = spu_extract(r5, 0);
+	(void)r5;
 
 	if ((arg.codec != VENC_CODEC_H264 && arg.codec != VENC_CODEC_MPEG2) || !arg.out_size || !arg.slot_size ||
 	    (arg.in_ea | arg.slot_size | arg.out_ea | arg.out_size) & (VENC_ALIGN - 1) ||
@@ -775,7 +758,6 @@ int main(vector unsigned int r3, vector unsigned int r4, vector unsigned int r5)
 			break;
 		}
 		if (src < 2) {
-			trace(src, msg, len);
 			encoder_message(len);
 		} else
 			host_message();
