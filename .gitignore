@@ -17,3 +17,4 @@ Module.symvers
 /tools/spurs-vdec-test/spurs-vdec-test
 /va/test/va-image-test
 /objs/
+/tools/winboot-trace/winboot-trace

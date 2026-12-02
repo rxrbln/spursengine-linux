@@ -21,6 +21,7 @@ repository (`docs/hardware.md`, `boot.md`, `host-protocol.md`, `runtime.md`,
 | `sim/` | card simulator for testing without hardware (`SPURS_SIM=.../libspurs-sim.so`) |
 | `tools/spurs-bringup/` | card bring-up and test tool, with a minimal SPU test program |
 | `tools/spurs-vdec-test/` | decodes a stream on the card and compares every picture with libavcodec |
+| `tools/winboot-trace/` | runs the Windows driver's firmware boot code against the real card, logs every register access |
 
 ## Driver
 
@@ -123,6 +124,27 @@ frame memory positions are the documented ones.
 `make -C tools/spurs-vdec-test check` decodes progressive and interlaced
 MPEG-2 and H.264 streams (CIF to 1080p) through it and compares every
 picture with libavcodec.
+
+## Windows boot trace
+
+`tools/winboot-trace` runs the firmware boot of Canopus' Windows driver
+(`mhx_c1_krnl.sys` from the MHX-C1 x64 package, read at run time, not part
+of this repository) under Unicorn against the real card: EvtDeviceD0Entry,
+the boot IOCTL from the reset hold to the reset release, then the ISR,
+DPC, boot timer and BAR watchdog until the boot-complete event. BAR0 is
+mapped straight into the emulator, so every load and store reaches the card
+with the vendor code's own width; DMA buffers are hugepages with their
+physical addresses; kernel and KMDF calls are stubs, interrupts are polled
+(INTx disabled). Every access goes to `--log`, stdout folds window copies
+and idle HOSTAT polls.
+
+    make -C tools/winboot-trace     # static binary, needs libunicorn.a
+    # on the test box, next to winboot-trace and mhx_c1_krnl.sys:
+    sh winboot-run.sh [--sg 0x10000] [--observe MS]
+
+`winboot-run.sh` takes the card lock, unloads `spurs`, re-enumerates the
+card before and after the run. `--sim REQ,...` replays boot requests
+without a card.
 
 ## License
 
