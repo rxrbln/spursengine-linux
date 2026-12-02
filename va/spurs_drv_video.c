@@ -160,7 +160,7 @@ static VAStatus query_config_entrypoints(VADriverContextP ctx, VAProfile profile
  * picture types; one L0 reference and none in L1 keep clients at I and P
  * pictures in display order, one slice per picture.
  */
-static uint32_t attrib_value(VAEntrypoint ep, VAConfigAttribType type)
+static uint32_t attrib_value(VAProfile p, VAEntrypoint ep, VAConfigAttribType type)
 {
 	const int enc = ep == VAEntrypointEncSlice;
 
@@ -181,6 +181,11 @@ static uint32_t attrib_value(VAEntrypoint ep, VAConfigAttribType type)
 		return enc ? 1 : VA_ATTRIB_NOT_SUPPORTED;
 	case VAConfigAttribEncMaxSlices:
 		return enc ? 1 : VA_ATTRIB_NOT_SUPPORTED;
+	case VAConfigAttribEncInterlaced:
+		return !enc ? VA_ATTRIB_NOT_SUPPORTED :
+		       p == VAProfileH264ConstrainedBaseline ? VA_ENC_INTERLACED_NONE :
+		       p == VAProfileH264Main || p == VAProfileH264High ? VA_ENC_INTERLACED_FIELD :
+		       VA_ENC_INTERLACED_FRAME;
 	default:
 		return VA_ATTRIB_NOT_SUPPORTED;
 	}
@@ -196,7 +201,7 @@ static VAStatus get_config_attributes(VADriverContextP ctx, VAProfile profile, V
 	if (!supported(DRV(ctx), profile, entrypoint))
 		return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
 	for (i = 0; i < num; i++)
-		list[i].value = attrib_value(entrypoint, list[i].type);
+		list[i].value = attrib_value(profile, entrypoint, list[i].type);
 	return VA_STATUS_SUCCESS;
 }
 
@@ -231,6 +236,11 @@ static VAStatus create_config(VADriverContextP ctx, VAProfile profile, VAEntrypo
 			break;
 		case VAConfigAttribEncPackedHeaders:
 			if (entrypoint != VAEntrypointEncSlice || v != VA_ENC_PACKED_HEADER_NONE)
+				return VA_STATUS_ERROR_INVALID_VALUE;
+			break;
+		case VAConfigAttribEncInterlaced:
+			if (entrypoint != VAEntrypointEncSlice ||
+			    (v & ~attrib_value(profile, entrypoint, VAConfigAttribEncInterlaced)))
 				return VA_STATUS_ERROR_INVALID_VALUE;
 			break;
 		default:
@@ -274,7 +284,7 @@ static VAStatus query_config_attributes(VADriverContextP ctx, VAConfigID id, VAP
 	static const VAConfigAttribType types[] = { VAConfigAttribRTFormat, VAConfigAttribMaxPictureWidth,
 						    VAConfigAttribMaxPictureHeight, VAConfigAttribRateControl,
 						    VAConfigAttribEncPackedHeaders, VAConfigAttribEncMaxRefFrames,
-						    VAConfigAttribEncMaxSlices };
+						    VAConfigAttribEncMaxSlices, VAConfigAttribEncInterlaced };
 	struct drv *drv = DRV(ctx);
 	struct config *c;
 	unsigned int i;
@@ -292,7 +302,7 @@ static VAStatus query_config_attributes(VADriverContextP ctx, VAConfigID id, VAP
 	if (!c)
 		return VA_STATUS_ERROR_INVALID_CONFIG;
 	for (i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
-		uint32_t v = attrib_value(*entrypoint, types[i]);
+		uint32_t v = attrib_value(*profile, *entrypoint, types[i]);
 
 		if (v == VA_ATTRIB_NOT_SUPPORTED)
 			continue;
@@ -1438,7 +1448,7 @@ __attribute__((visibility("default"))) VAStatus VA_DRIVER_INIT_FUNC(VADriverCont
 	ctx->version_minor = VA_MINOR_VERSION;
 	ctx->max_profiles = 6;
 	ctx->max_entrypoints = 2;
-	ctx->max_attributes = 7;
+	ctx->max_attributes = 8;
 	ctx->max_image_formats = 1;
 	ctx->max_subpic_formats = 1;	/* libva requires one, none are offered */
 	ctx->max_display_attributes = 0;

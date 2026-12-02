@@ -42,7 +42,11 @@ struct spurs_venc_config {
 	int cavlc;			/* H.264: CAVLC instead of CABAC (Baseline always) */
 	int closed_gop;			/* MPEG-2 */
 	int intra_dc_precision;		/* MPEG-2: 0..2 = 8..10 bit */
-	int interlaced;			/* H.264 field pictures, MPEG-2 interlaced frame pictures */
+	/*
+	 * H.264 field pictures (height a multiple of 4, above 288; bottom field first needs
+	 * B pictures), MPEG-2 interlaced frame pictures (an even number of macroblock rows)
+	 */
+	int interlaced;
 	int bottom_field_first;
 	int aspect;			/* display aspect: 0 square pixels, 2 4:3, 3 16:9 */
 	uint32_t slots;			/* card input pictures, 0 = 3 */
@@ -58,6 +62,7 @@ struct spurs_venc_frame {
 struct spurs_venc_packet {
 	uint8_t *data;			/* malloc'd, spurs_venc_packet_free() */
 	size_t size;
+	size_t field_size;		/* H.264 interlaced: bytes of the first field picture, else 0 */
 	int64_t pts, dts;		/* dts: pts of the coding position, delayed by one picture with B pictures */
 	uint32_t number;		/* input picture number since the stream start */
 	char type;			/* 'I', 'P', 'B', 0 = not found */

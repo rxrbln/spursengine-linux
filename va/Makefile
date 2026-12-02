@@ -24,6 +24,9 @@ $(LIB)/libspurs.a: FORCE
 test/va-image-test: test/va-image-test.c
 	$(CC) $(CFLAGS) -o $@ $< $(shell pkg-config --cflags --libs libva libva-x11 x11)
 
+test/va-enc-test: test/va-enc-test.c
+	$(CC) $(CFLAGS) -o $@ $< $(shell pkg-config --cflags --libs libva libva-x11 x11 libavcodec libavutil) -lm
+
 test/yuvcmp: test/yuvcmp.c
 	$(CC) $(CFLAGS) -Wall -o $@ $< -lm
 
@@ -33,6 +36,6 @@ check: spurs_drv_video.so test/va-image-test
 	test/check.sh
 
 clean:
-	rm -f *.o spurs_drv_video.so test/va-image-test test/yuvcmp
+	rm -f *.o spurs_drv_video.so test/va-image-test test/va-enc-test test/yuvcmp
 
 .PHONY: all check clean FORCE

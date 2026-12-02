@@ -10,6 +10,9 @@
  * The encoder outputs a picture only when the fourth after it arrives: a
  * coded buffer waited for that cannot complete otherwise ends the stream,
  * the next picture starts a new one with an IDR picture.
+ * Interlaced H.264 is coded as field pairs. The surface holds both fields:
+ * the client's first field picture has the frame encoded, the second one
+ * only names the coded buffer for its half.
  *
  * Copyright © 2026, René Rebe <rene@exactco.de>
  */
@@ -33,6 +36,8 @@ struct epic {
 	uint64_t tag, stream;
 	uint32_t idx;
 	VABufferID buf;
+	int fields;			/* buf takes the first field, buf2 the second */
+	VABufferID buf2;		/* VA_INVALID_ID until the client's second field */
 };
 
 struct enc {
@@ -58,6 +63,13 @@ struct enc {
 		VAEncPictureParameterBufferH264 h264;
 		VAEncPictureParameterBufferMPEG2 mpeg2;
 	} pic;
+	struct {
+		int open, bottom;	/* a first field without its second, its parity */
+		uint64_t tag;
+		VASurfaceID target;
+		uint8_t *data;		/* the second field when it came out before the client's */
+		size_t size;
+	} field;
 	VAEncMiscParameterRateControl rc;
 	int have_rc;
 	uint32_t framerate;
@@ -69,12 +81,21 @@ struct enc {
 	unsigned int npend, pend_alloc;
 };
 
-static void coded_done(struct drv *drv, struct enc *c, const struct epic *e, uint8_t *data, size_t size)
+static void coded_start(struct enc *c, struct buffer *b, uint64_t tag)
 {
-	struct buffer *b = heap_get(&drv->buffers, e->buf);
+	free(b->seg.buf);
+	memset(&b->seg, 0, sizeof(b->seg));
+	b->coded = CODED_PENDING;
+	b->enc = c->id;
+	b->tag = tag;
+}
+
+static void coded_done(struct enc *c, VABufferID id, uint64_t tag, uint8_t *data, size_t size)
+{
+	struct buffer *b = heap_get(&c->drv->buffers, id);
 
 	if (b && b->type == VAEncCodedBufferType && b->coded == CODED_PENDING && b->enc == c->id &&
-	    b->tag == e->tag) {
+	    b->tag == tag) {
 		free(b->seg.buf);
 		memset(&b->seg, 0, sizeof(b->seg));
 		b->seg.buf = data;
@@ -85,6 +106,29 @@ static void coded_done(struct drv *drv, struct enc *c, const struct epic *e, uin
 	free(data);
 }
 
+/* a coded picture, or NULL for a lost one, into the buffers waiting for it */
+static void epic_done(struct enc *c, const struct epic *e, uint8_t *data, size_t size, size_t field_size)
+{
+	if (e->fields) {
+		size_t n = data && field_size < size ? size - field_size : 0;
+		uint8_t *second = n && field_size ? malloc(n) : NULL;
+
+		if (second) {
+			memcpy(second, data + field_size, n);
+			size = field_size;
+		}
+		if (e->buf2 != VA_INVALID_ID) {
+			coded_done(c, e->buf2, e->tag, second, n);
+		} else if (c->field.open && c->field.tag == e->tag) {
+			c->field.data = second;
+			c->field.size = n;
+		} else {
+			free(second);
+		}
+	}
+	coded_done(c, e->buf, e->tag, data, size);
+}
+
 /* pictures that can not come any more: those of ended streams, or all */
 static void fail_pend(struct enc *c, int all)
 {
@@ -92,7 +136,7 @@ static void fail_pend(struct enc *c, int all)
 
 	for (i = 0; i < c->npend;) {
 		if (all || c->pend[i].stream < c->ends) {
-			coded_done(c->drv, c, &c->pend[i], NULL, 0);
+			epic_done(c, &c->pend[i], NULL, 0, 0);
 			c->pend[i] = c->pend[--c->npend];
 		} else {
 			i++;
@@ -116,7 +160,7 @@ static void deliver(struct enc *c, struct spurs_venc_packet *p)
 	struct epic *e = pend_find(c, p->pts);
 
 	if (e) {
-		coded_done(c->drv, c, e, p->data, p->size);
+		epic_done(c, e, p->data, p->size, p->field_size);
 		p->data = NULL;
 		*e = c->pend[--c->npend];
 	}
@@ -209,6 +253,7 @@ void enc_destroy(struct enc *c)
 		spurs_venc_close(c->venc);
 	pthread_mutex_destroy(&c->feed_lock);
 	pthread_mutex_destroy(&c->venc_lock);
+	free(c->field.data);
 	free(c->pend);
 	free(c->pad);
 	free(c);
@@ -335,6 +380,16 @@ static void mpeg2_rate(float f, uint32_t *num, uint32_t *den)
 	*den = 1;
 }
 
+/* H.264: 0 frame, 1 top, 2 bottom field picture */
+static int field_picture(const struct enc *c)
+{
+	uint32_t f = c->pic.h264.CurrPic.flags & (VA_PICTURE_H264_TOP_FIELD | VA_PICTURE_H264_BOTTOM_FIELD);
+
+	if (c->codec != SPURS_VENC_H264)
+		return 0;
+	return f == VA_PICTURE_H264_TOP_FIELD ? 1 : f == VA_PICTURE_H264_BOTTOM_FIELD ? 2 : 0;
+}
+
 static VAStatus build_config(struct enc *c, struct spurs_venc_config *cfg)
 {
 	uint32_t bits = 0, avg, max;
@@ -346,23 +401,31 @@ static VAStatus build_config(struct enc *c, struct spurs_venc_config *cfg)
 	if (c->codec == SPURS_VENC_H264) {
 		const VAEncSequenceParameterBufferH264 *s = &c->seq.h264;
 		static const uint8_t levels[] = { 11, 12, 13, 20, 21, 22, 30, 31, 32, 40, 41 };
-		unsigned int i;
+		const VAPictureH264 *cur = &c->pic.h264.CurrPic;
+		const int field = field_picture(c);
+		unsigned int i, crop_y;
 
-		if (!s->seq_fields.bits.frame_mbs_only_flag || s->seq_fields.bits.chroma_format_idc != 1)
+		if (s->seq_fields.bits.chroma_format_idc != 1)
 			return VA_STATUS_ERROR_INVALID_PARAMETER;
+		cfg->interlaced = !s->seq_fields.bits.frame_mbs_only_flag;
+		if (cfg->interlaced ? c->profile == 66 || s->seq_fields.bits.mb_adaptive_frame_field_flag : field)
+			return VA_STATUS_ERROR_INVALID_PARAMETER;
+		cfg->bottom_field_first = cfg->interlaced &&
+					  (field ? field == 2 : cur->BottomFieldOrderCnt < cur->TopFieldOrderCnt);
+		crop_y = cfg->interlaced ? 4 : 2;
 		cfg->width = 16 * s->picture_width_in_mbs;
 		cfg->height = 16 * s->picture_height_in_mbs;
 		if (s->frame_cropping_flag) {
 			if (s->frame_crop_left_offset || s->frame_crop_top_offset ||
-			    2 * s->frame_crop_right_offset >= cfg->width || 2 * s->frame_crop_bottom_offset >= cfg->height)
+			    2 * s->frame_crop_right_offset >= cfg->width || crop_y * s->frame_crop_bottom_offset >= cfg->height)
 				return VA_STATUS_ERROR_INVALID_PARAMETER;
 			cfg->width -= 2 * s->frame_crop_right_offset;
-			cfg->height -= 2 * s->frame_crop_bottom_offset;
+			cfg->height -= crop_y * s->frame_crop_bottom_offset;
 		}
 		cfg->gop = gop_length(s->intra_period, 1023);
 		cfg->profile = c->profile;
 		for (i = 0; i < sizeof(levels); i++)
-			if (levels[i] == s->level_idc)
+			if (levels[i] == s->level_idc && (!cfg->interlaced || levels[i] >= 21))
 				cfg->level = s->level_idc;
 		cfg->cavlc = !c->pic.h264.pic_fields.bits.entropy_coding_mode_flag;
 		if (s->vui_parameters_present_flag && s->vui_fields.bits.timing_info_present_flag &&
@@ -381,8 +444,13 @@ static VAStatus build_config(struct enc *c, struct spurs_venc_config *cfg)
 		const VAEncSequenceParameterBufferMPEG2 *s = &c->seq.mpeg2;
 		unsigned int level = s->sequence_extension.bits.profile_and_level_indication & 15;
 
-		if (!s->sequence_extension.bits.progressive_sequence)
+		const uint32_t frame = 3;
+
+		cfg->interlaced = !s->sequence_extension.bits.progressive_sequence;
+		if (cfg->interlaced && c->pic.mpeg2.picture_coding_extension.bits.picture_structure != frame)
 			return VA_STATUS_ERROR_INVALID_PARAMETER;
+		cfg->bottom_field_first = cfg->interlaced &&
+					  !c->pic.mpeg2.picture_coding_extension.bits.top_field_first;
 		cfg->width = s->picture_width;
 		cfg->height = s->picture_height;
 		cfg->gop = gop_length(s->intra_period, 18);
@@ -534,29 +602,41 @@ static int key_requested(const struct enc *c)
 	return c->pic.h264.pic_fields.bits.idr_pic_flag || c->slice_type % 5 == 2 || c->slice_type % 5 == 4;
 }
 
-VAStatus enc_end(struct enc *c)
+/* feed_lock and drv lock held: the frame went in with the first field */
+static VAStatus second_field(struct enc *c, VABufferID coded)
+{
+	struct epic *e = pend_find(c, c->field.tag);
+
+	c->field.open = 0;
+	if (e && e->buf == coded)
+		return VA_STATUS_ERROR_INVALID_BUFFER;
+	coded_start(c, heap_get(&c->drv->buffers, coded), c->field.tag);
+	if (e) {
+		e->buf2 = coded;
+	} else {
+		coded_done(c, coded, c->field.tag, c->field.data, c->field.size);
+		c->field.data = NULL;
+	}
+	return VA_STATUS_SUCCESS;
+}
+
+/* feed_lock and drv lock held */
+static VAStatus encode_picture(struct enc *c, VABufferID coded)
 {
 	struct drv *drv = c->drv;
+	struct surface *s = heap_get(&drv->surfaces, c->target);
+	const int field = field_picture(c);
 	struct spurs_venc_config cfg;
-	VABufferID coded;
-	struct buffer *b;
-	struct surface *s;
 	struct epic *e;
 	uint64_t tag;
 	VAStatus st;
 	int ret;
 
-	c->refs++;
-	pthread_mutex_unlock(&drv->lock);
-	pthread_mutex_lock(&c->feed_lock);
-	pthread_mutex_lock(&drv->lock);
-	coded = c->codec == SPURS_VENC_H264 ? c->pic.h264.coded_buf : c->pic.mpeg2.coded_buf;
-	b = heap_get(&drv->buffers, coded);
-	s = heap_get(&drv->surfaces, c->target);
-	st = !c->have_seq || !c->have_pic ? VA_STATUS_ERROR_INVALID_PARAMETER :
-	     !b || b->type != VAEncCodedBufferType ? VA_STATUS_ERROR_INVALID_BUFFER :
-	     !s ? VA_STATUS_ERROR_INVALID_SURFACE : build_config(c, &cfg);
-	if (!st && s && (s->width < cfg.width || s->height < cfg.height))
+	c->field.open = 0;
+	free(c->field.data);
+	c->field.data = NULL;
+	st = build_config(c, &cfg);
+	if (!st && (s->width < cfg.width || s->height < cfg.height))
 		st = VA_STATUS_ERROR_INVALID_SURFACE;
 	if (!st && (!c->venc || c->error || memcmp(&cfg, &c->cfg, sizeof(cfg))))
 		st = open_encoder(c, &cfg);
@@ -581,23 +661,53 @@ VAStatus enc_end(struct enc *c)
 		e->stream = c->stream;
 		e->idx = c->stream_n;
 		e->buf = coded;
-		b = heap_get(&drv->buffers, coded);
-		free(b->seg.buf);
-		memset(&b->seg, 0, sizeof(b->seg));
-		b->coded = CODED_PENDING;
-		b->enc = c->id;
-		b->tag = tag;
+		e->fields = field != 0;
+		e->buf2 = VA_INVALID_ID;
+		c->field.open = e->fields;
+		c->field.bottom = field == 2;
+		c->field.tag = tag;
+		c->field.target = c->target;
+		coded_start(c, heap_get(&drv->buffers, coded), tag);
 		ret = submit(c, heap_get(&drv->surfaces, c->target), tag);
 		if (ret) {
 			fprintf(stderr, "spurs_drv_video: encoding failed: %s\n", spurs_strerror(ret));
+			c->field.open = 0;
 			e = pend_find(c, tag);
 			if (e) {
-				coded_done(drv, c, e, NULL, 0);
+				epic_done(c, e, NULL, 0, 0);
 				*e = c->pend[--c->npend];
 			}
 			st = VA_STATUS_ERROR_ENCODING_ERROR;
 		}
 	}
+	return st;
+}
+
+VAStatus enc_end(struct enc *c)
+{
+	struct drv *drv = c->drv;
+	struct buffer *b;
+	VABufferID coded;
+	VAStatus st;
+	int field;
+
+	c->refs++;
+	pthread_mutex_unlock(&drv->lock);
+	pthread_mutex_lock(&c->feed_lock);
+	pthread_mutex_lock(&drv->lock);
+	coded = c->codec == SPURS_VENC_H264 ? c->pic.h264.coded_buf : c->pic.mpeg2.coded_buf;
+	b = heap_get(&drv->buffers, coded);
+	field = field_picture(c);
+	if (!c->have_seq || !c->have_pic)
+		st = VA_STATUS_ERROR_INVALID_PARAMETER;
+	else if (!b || b->type != VAEncCodedBufferType)
+		st = VA_STATUS_ERROR_INVALID_BUFFER;
+	else if (!heap_get(&drv->surfaces, c->target))
+		st = VA_STATUS_ERROR_INVALID_SURFACE;
+	else if (c->field.open && c->field.target == c->target && field == (c->field.bottom ? 1 : 2))
+		st = second_field(c, coded);
+	else
+		st = encode_picture(c, coded);
 	c->target = VA_INVALID_ID;
 	c->have_pic = 0;
 	c->refs--;
@@ -621,7 +731,7 @@ static void check_stall(struct enc *c, uint64_t tag, uint64_t since)
 	if (e->stream != c->stream) {
 		if (now - since >= FLUSH_MS) {
 			fprintf(stderr, "spurs_drv_video: the encoder did not end the stream\n");
-			coded_done(drv, c, e, NULL, 0);
+			epic_done(c, e, NULL, 0, 0);
 			c->pend[e - c->pend] = c->pend[--c->npend];
 		}
 		return;

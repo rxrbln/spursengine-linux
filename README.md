@@ -164,6 +164,12 @@ Measured on an MHX-C1 (`tools/spurs-venc-test`, decoded with libavcodec):
   pictures/s, 720x576 180 / 161 pictures/s, about 300000 macroblocks/s.
 - The encoders need at least 4 pictures per stream; shorter streams end
   without output. The H.264 encoder writes no 8x8 transform.
+- Interlaced limits of the firmware, refused with -EINVAL: H.264 bottom
+  field first without B pictures (the decoded pictures drift from the source
+  until the next I picture, 27 instead of 35 dB; correct with B pictures),
+  H.264 below 10 macroblock rows per field (288 lines and less: damaged
+  pictures), MPEG-2 with an odd number of macroblock rows (240, 720 lines:
+  status 0x10, no output). H.264 heights are multiples of 4 (cropping unit).
 
 `make -C tools/spurs-venc-test check` runs both codecs at CIF and 720x576,
 progressive and interlaced, on the card.
@@ -205,7 +211,7 @@ picture with libavcodec.
 ### Encoding
 
 `VAEntrypointEncSlice` for the same profiles, on the card's encoders
-(libspurs `spurs_venc`), 320x240 to 1920x1088, progressive, NV12. The
+(libspurs `spurs_venc`), 320x240 to 1920x1088, NV12. The
 encoders choose the picture types and write SPS / PPS / SEI and sequence /
 GOP headers themselves, so the configuration offers: rate control CBR and
 VBR (no CQP, clients must give a bit rate), no packed headers, one L0 and
@@ -222,6 +228,15 @@ then disables B frames) and one slice.
   `-g 120` gives I pictures every 15), so each I picture of the client is
   one of the stream; H.264 I pictures are all IDR. HRD / VBV sizes are the
   encoder's own for the level.
+- Interlaced (`VAConfigAttribEncInterlaced`): H.264 Main / High FIELD,
+  MPEG-2 FRAME. H.264 with frame_mbs_only_flag 0 is coded as field pairs: a
+  frame picture puts both fields into its coded buffer; with a picture per
+  field (same input surface, TOP_FIELD / BOTTOM_FIELD in CurrPic) the first
+  one has the whole frame encoded and each gets its own field. MBAFF is
+  refused. MPEG-2 with progressive_sequence 0 gives interlaced frame
+  pictures, the order from top_field_first. H.264 bottom field first is
+  refused: clients code no B pictures, see the limits above. FFmpeg's VA-API
+  encoders are progressive only; `va/test/va-enc-test` is a client for it.
 - One hardware stream per context, reopened when these parameters change.
   `vaEndPicture` copies the input surface to the card with a tag as PTS; a
   thread per context puts each coded picture into the coded buffer its tag
@@ -246,6 +261,10 @@ then disables B frames) and one slice.
   muxer needs it for the header: write Annex B (`-f h264`) and remux
   (`-c copy`). MPEG-2 goes into Matroska directly.
 
+`va/test/il-check.sh` (on the card, with `make -C va test/va-enc-test`)
+encodes progressive and interlaced, per frame and per field, decodes with
+libavcodec and checks PSNR, field order, the parity of each coded field and
+that the unsupported cases are refused.
 `va/test/enc-check.sh` (on the card, with an FFmpeg with VA-API, lavfi and
 the psnr filter) encodes testsrc2 with temporal noise in both codecs, CBR
 and VBR, at CIF, 720x576 and 1920x1080 (250 pictures) and 1..3 picture

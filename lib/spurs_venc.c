@@ -192,6 +192,9 @@ static int build_h264(struct spurs_venc *e, uint8_t *p, uint8_t *fsi, uint32_t f
 		return -EINVAL;
 	mbps = (uint32_t)((uint64_t)mbs * c->fps_num / c->fps_den);
 	for (i = 0; i < sizeof(levels) / sizeof(levels[0]); i++) {
+		/* Table A-4: no interlaced coding below level 2.1 */
+		if (il && levels[i].idc < 21)
+			continue;
 		if (level ? levels[i].idc != level :
 			    mbs > levels[i].fs || mbps > levels[i].mbps || max > levels[i].br)
 			continue;
@@ -272,7 +275,7 @@ static int build_h264(struct spurs_venc *e, uint8_t *p, uint8_t *fsi, uint32_t f
 	put(p, 0x158, 16);
 	put(p, 0x15c, 16);
 	put(p, 0x160, c->bframes ? 1 : 0);
-	put(p, 0x164, c->bframes ? 2 : 1);	/* = max_num_ref_frames the encoder writes */
+	put(p, 0x164, c->bframes || il ? 2 : 1);	/* = max_num_ref_frames the encoder writes */
 	put(p, 0x168, 1);
 	put(p, 0x16c, 1);		/* buffering period SEI */
 	put(p, 0x170, 1);		/* picture timing SEI */
@@ -430,9 +433,15 @@ static int check_config(struct spurs_venc *e)
 	if (c->interlaced && c->codec == SPURS_VENC_H264) {
 		e->mb_h = (c->height / 2 + 15) / 16;
 		e->coded_h = 32 * e->mb_h;
+		/* below 10 rows, or bottom first without B pictures: damaged pictures (measured) */
+		if (c->height % 4 || e->mb_h < 10 || (c->bottom_field_first && !c->bframes))
+			return -EINVAL;
 	} else {
 		e->coded_h = (c->height + 15) & ~15u;
 		e->mb_h = e->coded_h / 16;
+		/* the firmware stops with status 0x10 (measured) */
+		if (c->interlaced && e->mb_h % 2)
+			return -EINVAL;
 	}
 	e->y_pitch = e->coded_w;
 	if (c->format == SPURS_VENC_NV12) {
@@ -572,6 +581,7 @@ static void packet_event(struct spurs_venc *e, const uint8_t *m, uint8_t **bounc
 	for (i = 0; i < 32; i++)
 		p.completion[i] = spurs_be32(m + VENC_EVT_HDR + 4 * i);
 	p.size = (size_t)s1 + s2;
+	p.field_size = s2 ? s1 : 0;
 	if (p.size) {
 		p.data = malloc(p.size);
 		if (!p.data)
