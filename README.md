@@ -324,7 +324,7 @@ needs an end-of-picture marker instead.
 `av1/` decodes AV1 (8 bit 4:2:0) on the four SPEs with the PS3's SPU programs
 and a dav1d 1.5.5 carrying `patches/dav1d-spe.patch` of the ps3/rsx
 repository, meson `-Dspe=card`. `make -C av1` builds the SPU programs with
-polled job rings, the backend (`card-av1.cpp`) and the dav1d tool; on the box:
+polled job rings and packed coefficients, the backend (`card-av1.cpp`) and the dav1d tool; on the box:
 
     ./dav1d --threads 1 --spe 4 -i stream.ivf -o out.y4m
     ./check.sh ./dav1d stream.ivf...    # against dav1d's C code, and the speed
@@ -338,24 +338,26 @@ block copy, neither CDEF nor loop restoration) are decoded on the host, the
 references move as needed.
 
 Identical to dav1d's C on eight streams (322x242 to 1920x1080, 64 and 128
-superblocks, 1 and 2 tile columns) with every block on the SPEs, with 2 and 3
-SPEs, and with every fifth frame forced to the host. Decoding speed in frames
+superblocks, 1 and 2 tile columns) with every block on the SPEs, four of them
+also with 2 and 3 SPEs. Every fifth frame forced to the host was identical with
+an earlier version, not repeated since. Decoding speed in frames
 per second, MHX-C1 in an FX-6100 box, one x86 thread of dav1d without assembly
 (298 frames, null muxer):
 
 | Stream | 4 SPEs | x86 core, C |
 |---|---|---|
-| svt_720p | 21.9 | 40.1 |
-| aom_720p (128x128) | 16.0 | 36.2 |
-| svt_1080p | 12.8 | 18.5 |
-| aom_1080p (128x128) | 10.8 | 19.3 |
+| svt_720p | 28.4 | 40.1 |
+| aom_720p (128x128) | 21.8 | 36.2 |
+| svt_1080p | 15.6 | 18.5 |
+| aom_1080p (128x128) | 14.3 | 19.3 |
 
-svt_720p needs about 34 ms of filters, 5 ms of deblocking, 49 ms of inter (45
-of it prediction, 2.6 inverse transforms) and 3 ms of intra reconstruction per
-frame, summed over the SPEs. With one filtering SPE instead of two the 1080p
-streams reach 9.7 and 9.4. svt_720p varied by up to 9 % between runs (19.8 to
-21.9). The frames do not overlap. A card command takes about
-0.2 ms, so the number of commands matters more than their size. Not tested:
+svt_720p needs about 34 ms of filters, 5 ms of deblocking, 32 ms of inter (28
+of it prediction, 2.5 inverse transforms) and 3 ms of intra reconstruction per
+frame, summed over the SPEs: each is busy for 18 to 20 of the 35 ms. The frames
+do not overlap. The coefficients go up as bitmaps and nonzero quadwords
+(svt_720p 546 instead of 1232 KB per frame), a row costs an upload and one ring
+command, and the planes are downloaded by a thread each. A card command takes
+about 0.2 ms and commands of several threads overlap. Not tested:
 recovery after a card error. The build is 8 bit only (`-Dbitdepths=8`).
 
 ## PS3 SPU programs
