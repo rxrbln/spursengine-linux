@@ -51,6 +51,7 @@ struct spurs_vdec {
 	/* decoded pictures not yet taken */
 	struct spurs_vdec_picture *pics;
 	unsigned int npics, pics_alloc;
+	uint32_t filler_slots;		/* their pictures are given back by spurs_vdec_get_picture */
 	int ready, ends, error, quit;
 	uint64_t version;
 
@@ -121,6 +122,11 @@ static void picture_event(struct spurs_vdec *d, const uint8_t *m)
 	if (d->codec == SPURS_VDEC_VC1) {	/* no PTS in the side info */
 		struct vc1_stamp t = vc1_pop(&d->vc1, si(s, VDEC_SI_TYPE) >= VDEC_SI_TYPE_B ? VC1_B : VC1_REF);
 
+		if (t.filler) {
+			d->filler_slots |= p->slot < 32 ? 1u << p->slot : 0;
+			d->npics--;
+			return;
+		}
 		p->has_pts = t.has_pts;
 		p->pts = t.pts;
 	}
@@ -465,13 +471,15 @@ static int feed_locked(struct spurs_vdec *d, const void *data, size_t size, uint
 /* VC-1: no end of sequence code (the decoder stops at one), no B picture without its references */
 static int feed_vc1(struct spurs_vdec *d, const void *data, size_t size, uint64_t pts, int has_pts)
 {
-	int ret = 0, type = vc1_scan(&d->vc1, data, &size);
+	struct vc1_stamp s = { pts, has_pts, VC1_NONE, 0 };
+	int ret = 0;
 
-	if (!size || (type == VC1_B && d->vc1.refs < 2))
+	s.type = vc1_scan(&d->vc1, data, &size);
+	if (!size || (s.type == VC1_B && d->vc1.refs < 2))
 		return 0;
-	if (type != VC1_NONE) {
+	if (s.type != VC1_NONE) {
 		pthread_mutex_lock(&d->lock);
-		ret = vc1_push(&d->vc1, type, pts, has_pts);
+		ret = vc1_push(&d->vc1, &s);
 		pthread_mutex_unlock(&d->lock);
 	}
 	return ret ? ret : feed_locked(d, data, size, pts, has_pts, 0);
@@ -486,6 +494,30 @@ int spurs_vdec_feed(struct spurs_vdec *d, const void *data, size_t size, uint64_
 		ret = feed_vc1(d, data, size, pts, has_pts);
 	else
 		ret = feed_locked(d, data, size, pts, has_pts, 0);
+	pthread_mutex_unlock(&d->feed_lock);
+	return ret > 0 ? -EIO : ret;
+}
+
+int spurs_vdec_push_out(struct spurs_vdec *d, unsigned int n)
+{
+	const struct vc1_stamp s = { 0, 0, VC1_B, 1 };
+	uint8_t b[VC1_FILLER_MAX];
+	size_t size;
+	int ret = 0;
+
+	if (d->codec != SPURS_VDEC_VC1)
+		return -ENOTSUP;
+	pthread_mutex_lock(&d->feed_lock);
+	size = vc1_filler(&d->vc1, b);
+	if (!size)
+		ret = -ENOTSUP;
+	while (!ret && n--) {
+		pthread_mutex_lock(&d->lock);
+		ret = vc1_push(&d->vc1, &s);
+		pthread_mutex_unlock(&d->lock);
+		if (!ret)
+			ret = feed_locked(d, b, size, 0, 0, 0);
+	}
 	pthread_mutex_unlock(&d->feed_lock);
 	return ret > 0 ? -EIO : ret;
 }
@@ -518,8 +550,22 @@ int spurs_vdec_get_picture(struct spurs_vdec *d, int timeout_ms, struct spurs_vd
 	if (timeout_ms >= 0)
 		deadline(&ts, timeout_ms);
 	pthread_mutex_lock(&d->lock);
-	while (!d->npics && !d->ends && !d->error && !ret)
+	for (;;) {
+		uint32_t slots = d->filler_slots, i;
+
+		d->filler_slots = 0;
+		if (slots) {
+			pthread_mutex_unlock(&d->lock);
+			for (i = 0; i < 32; i++)
+				if (slots >> i & 1)
+					send_cmd(d, VDEC_CMD_RELEASE, i, 0);
+			pthread_mutex_lock(&d->lock);
+			continue;
+		}
+		if (d->npics || d->ends || d->error || ret)
+			break;
 		ret = timeout_ms ? wait_cond(d, timeout_ms > 0 ? &ts : NULL) : -ETIMEDOUT;
+	}
 	if (d->npics) {
 		*pic = d->pics[0];
 		memmove(d->pics, d->pics + 1, --d->npics * sizeof(*d->pics));

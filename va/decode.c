@@ -25,6 +25,8 @@
 
 #define TAG_MASK	((1ull << 33) - 1)
 #define STALL_MS	200
+#define PUSH_OUT_MS	20	/* VC-1 */
+#define VC1_LAG		3	/* access units the decoder wants behind a picture */
 #define FLUSH_MS	3000
 #define POLL_MS		100
 #define HISTORY_MAX	(32 << 20)
@@ -108,6 +110,7 @@ struct ctx {
 	struct pend *pend;
 	unsigned int npend, pend_alloc;
 	uint64_t progress, ends;
+	int pushed_out;				/* VC-1: since the last access unit */
 	int error;
 };
 
@@ -953,6 +956,7 @@ static int feed_au(struct ctx *c, uint64_t tag)
 	pthread_mutex_lock(&drv->lock);
 	if (!ret)
 		add_history(c, tag);
+	c->pushed_out = 0;
 	return ret;
 }
 
@@ -1091,6 +1095,29 @@ static void ctx_flush(struct ctx *c, uint64_t progress)
 	pthread_mutex_unlock(&c->feed_lock);
 }
 
+/* drv lock held: VC-1, fillers behind the access units, which keeps the decoder's references */
+static void push_out(struct ctx *c, uint64_t progress)
+{
+	struct drv *drv = c->drv;
+	int ret;
+
+	c->refs++;
+	pthread_mutex_unlock(&drv->lock);
+	pthread_mutex_lock(&c->feed_lock);
+	pthread_mutex_lock(&drv->lock);
+	if (c->progress == progress && !c->pushed_out && !c->error && !c->quit) {
+		c->pushed_out = 1;
+		pthread_mutex_unlock(&drv->lock);
+		ret = spurs_vdec_push_out(c->vd, VC1_LAG);
+		pthread_mutex_lock(&drv->lock);
+		if (!ret)
+			c->progress = now_ms();
+	}
+	c->refs--;
+	pthread_cond_broadcast(&drv->cond);
+	pthread_mutex_unlock(&c->feed_lock);
+}
+
 /* drv lock held: the surface's context, flushed when it stalls */
 static struct ctx *check_stall(struct drv *drv, struct surface *s)
 {
@@ -1105,6 +1132,9 @@ static struct ctx *check_stall(struct drv *drv, struct surface *s)
 	if (!s->wait_since)
 		s->wait_since = now;
 	since = c->progress > s->wait_since ? c->progress : s->wait_since;
+	if (c->codec == SPURS_VDEC_VC1 && !c->pushed_out && now - since >= PUSH_OUT_MS)
+		push_out(c, c->progress);
+	else
 	if (now - since >= STALL_MS)
 		ctx_flush(c, c->progress);
 	return c;
@@ -1131,7 +1161,7 @@ VAStatus surface_wait(struct drv *drv, VASurfaceID id, uint64_t timeout_ns)
 		now = now_ms();
 		if (now >= limit)
 			return VA_STATUS_ERROR_TIMEDOUT;
-		drv_wait(drv, limit - now < STALL_MS / 4 ? limit - now : STALL_MS / 4);
+		drv_wait(drv, limit - now < PUSH_OUT_MS / 2 ? limit - now : PUSH_OUT_MS / 2);
 	}
 }
 

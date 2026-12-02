@@ -53,6 +53,13 @@ void spurs_vdec_close(struct spurs_vdec *d);
 
 /* one access unit (MPEG-2 / VC-1 from its first start code, H.264 Annex B NAL units) */
 int spurs_vdec_feed(struct spurs_vdec *d, const void *data, size_t size, uint64_t pts, int has_pts);
+/*
+ * VC-1: the decoder outputs a picture only 3 access units later. This feeds n
+ * B pictures without data, whose output is dropped, to get pictures out with
+ * nothing more to feed yet; the last reference picture needs the next one or a
+ * flush. -ENOTSUP: another codec, or fewer than 2 reference pictures so far.
+ */
+int spurs_vdec_push_out(struct spurs_vdec *d, unsigned int n);
 /* end of stream: the decoder outputs everything held, then reports the end */
 int spurs_vdec_flush(struct spurs_vdec *d);
 
