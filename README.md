@@ -17,7 +17,7 @@ repository (`docs/hardware.md`, `boot.md`, `host-protocol.md`, `runtime.md`,
 | `include/uapi/linux/spurs.h` | user interface: ioctls, command and transfer buffers |
 | `lib/` | libspurs: SP3 runtime access, hardware video decoding and encoding (`spurs.h`, `spurs_vdec.h`, `spurs_venc.h`) |
 | `spu/` | SPU programs for the card runtime: `vdec/vdec.elf` and `venc/venc.elf`, the decoder and encoder control programs |
-| `va/` | VA-API driver `spurs_drv_video.so` (MPEG-2, H.264 decoding and encoding through libspurs) |
+| `va/` | VA-API driver `spurs_drv_video.so` (MPEG-2, H.264 decoding and encoding, VC-1 decoding through libspurs) |
 | `sim/` | card simulator for testing without hardware (`SPURS_SIM=.../libspurs-sim.so`) |
 | `tools/spurs-bringup/` | card bring-up and test tool, with a minimal SPU test program |
 | `tools/spurs-vdec-test/` | decodes a stream on the card and compares every picture with libavcodec |
@@ -80,7 +80,7 @@ and `venc.elf`):
 - `spurs.h`: sessions, card memory (transfers of any size and alignment),
   queues, semaphores, wait multiple, SPE threads, system services, SPU
   program loading. Functions return 0, an SP3 result code or `-errno`.
-- `spurs_vdec.h`: MPEG-2 / H.264 decoding on the hardware decoders. The
+- `spurs_vdec.h`: MPEG-2 / H.264 / VC-1 decoding on the hardware decoders. The
   host feeds access units with a PTS and gets NV12 pictures in display
   order. `vdec.elf` (GPL, no Toshiba code) runs on an SPE of the card: it
   creates the decoder service, feeds its stream ring from a host-written
@@ -95,6 +95,47 @@ and `venc.elf`):
   encoder service, converts each picture from a host-written input slot
   into the encoder's macroblock format when the encoder asks for one and
   copies the coded pictures into a host-read output ring.
+
+## VC-1 decoding
+
+`SPURS_VDEC_VC1` decodes the Advanced Profile up to 1920x1080 on the card's
+VC-1 service (the VIP unit, shared with the H.264 decoder: the other fails
+with -EBUSY). Simple and Main profile are not supported: Toshiba's manual
+excludes them, and they have no start codes for the decoder to find.
+
+Measured on an MHX-C1 with `spurs-vdec-test vc1`, every picture
+bit-identical to libavcodec (25 runs each): SMPTE 421M conformance streams
+from FFmpeg's FATE suite (176x144, 320x240, 704x480, 720x480, skipped and
+field pictures, several slices) and the first pictures of samples from
+samples.ffmpeg.org (1280x720, 1440x576 with B pictures, 1920x1080 progressive
+from HD DVD and interlaced from Blu-ray). FFmpeg has no VC-1 encoder, so
+`check` takes streams of your own: `make check VC1="a.vc1 ..."`.
+
+| Size | Decoding | with NV12 readback |
+|---|---|---|
+| 320x240 .. 720x480 | 136 pictures/s | 136 |
+| 1280x720 | 118 | 115 |
+| 1920x1080 | 50 .. 57 | 50 .. 52 |
+
+What the decoder wants is in the commit history and the spursengine
+repository (`docs/codecs.md`, VC-1 decoder). Visible to a client:
+
+- Its side info has no PTS. libspurs keeps the stamps in display order.
+- B pictures in front of their references (open GOP at the start, after a
+  flush) are dropped at the input.
+- A picture comes out when the third access unit behind it arrives, the last
+  reference picture with the next one. `spurs_vdec_push_out` feeds B pictures
+  without data instead and drops their output.
+- A field pair is one access unit.
+
+Through VA-API (`VAProfileVC1Advanced`, FFmpeg 9.0.2) the same streams are
+bit-identical. Clients which keep some pictures in flight (`-hwaccel_output_format
+vaapi -extra_hw_frames 8`, `hwdownload` in the filters) reach about 45 pictures/s at
+1440x576 and 25 at 1920x1080 including start-up and framemd5 / raw output; FFmpeg's
+plain `-hwaccel vaapi` waits for each picture before it feeds the next and
+gets 17 and 10. VA-API does not pass POSTPROCFLAG: it is assumed 0 until a picture has a
+POSTPROC value, so a stream with the flag whose first pictures have POSTPROC 0
+decodes wrong. No stream at hand sets it.
 
 ## Hardware encoding
 
@@ -128,7 +169,7 @@ progressive and interlaced, on the card.
 
 ## Several streams
 
-Measured on the MHX-C1: the H.264 and the MPEG-2 decoder and one encoder
+Measured on the MHX-C1: the H.264 or VC-1 decoder, the MPEG-2 decoder and one encoder
 (H.264 or MPEG-2: the firmware runs one at a time) work at the same time,
 from any mix of processes and also through VA-API. A second stream on a
 taken unit fails at open with -EBUSY (VA_STATUS_ERROR_HW_BUSY). Card
@@ -139,8 +180,8 @@ context size), the encoder service for the coded size.
 ## VA-API driver
 
 `va/` (`make -C va`, `LIBVA_DRIVER_NAME=spurs LIBVA_DRIVERS_PATH=<repo>/va`):
-MPEG-2 Simple / Main and H.264 Constrained Baseline / Main / High, VLD and
-EncSlice, up to 1920x1088, for the codec units the card has. The hardware decoders
+MPEG-2 Simple / Main and H.264 Constrained Baseline / Main / High (VLD and
+EncSlice) and VC-1 Advanced (VLD), up to 1920x1088, for the codec units the card has. The hardware decoders
 parse the bitstream themselves, so each VA picture (field) is turned back
 into an access unit: H.264 SPS / PPS and MPEG-2 sequence / picture / quant
 matrix headers are rebuilt from the VA-API parameters in front of the

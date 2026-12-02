@@ -19,6 +19,7 @@ clean:
 .PHONY: clean FORCE
 
 # every picture of synthetic streams through libspurs, vdec.elf and the card simulator
+# (VC1="a.vc1 ...": Advanced Profile elementary streams too, FFmpeg has no encoder for them)
 TMP	:= ../../tmp/vdec-check
 SIM	:= ../../sim/libspurs-sim.so
 FF	:= ffmpeg -v error -y -f lavfi
@@ -36,6 +37,9 @@ check: spurs-vdec-test
 	for s in cif.h264 hd.h264 il.h264 cif.m2v il.m2v hd.m2v; do \
 		case $$s in *.h264) c=h264;; *) c=mpeg2;; esac; \
 		echo "$$s:"; SPURS_SIM=$(abspath $(SIM)) ./spurs-vdec-test $$c $(TMP)/$$s || exit 1; \
+	done
+	for s in $(VC1); do \
+		echo "$$s:"; SPURS_SIM=$(abspath $(SIM)) ./spurs-vdec-test vc1 $$s || exit 1; \
 	done
 	rm -rf $(TMP)
 

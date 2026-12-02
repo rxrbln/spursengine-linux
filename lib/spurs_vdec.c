@@ -332,9 +332,12 @@ int spurs_vdec_open(struct spurs *s, const struct spurs_vdec_config *cfg, struct
 	args[6] = d->out_ea;
 	args[7] = d->slot_size;
 	args[8] = d->nslots;
-	/* the VC-1 service decodes nothing when created for 720 x 576 or less */
-	args[9] = d->codec == SPURS_VDEC_VC1 && d->max_w <= 720 && d->max_h <= 576 ? 736 : d->max_w;
-	args[10] = d->max_h;
+	/*
+	 * The VC-1 service takes the same memory for every size and decodes nothing when
+	 * created for 720 x 576 or less: always the size of the vendor programs.
+	 */
+	args[9] = d->codec == SPURS_VDEC_VC1 ? 1920 : d->max_w;
+	args[10] = d->codec == SPURS_VDEC_VC1 ? 1088 : d->max_h;
 	ret = spurs_program_run(s, &d->prog, args, VDEC_ARG_WORDS, &d->thread);
 	if (ret)
 		goto err;
