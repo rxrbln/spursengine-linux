@@ -23,6 +23,8 @@ repository (`docs/hardware.md`, `boot.md`, `host-protocol.md`, `runtime.md`,
 | `tools/spurs-vdec-test/` | decodes a stream on the card and compares every picture with libavcodec |
 | `tools/spurs-venc-test/` | encodes pictures on the card, decodes the stream with libavcodec, reports PSNR and bit rate |
 | `tools/winboot-trace/` | runs the Windows driver's firmware boot code against the real card, logs every register access |
+| `tools/ps3-spe-test/` | runs SPU programs built for the PS3 (libspe2) and decoders using them on the card |
+| `examples/` | SPE compute examples, the SPU programs use only libspe2 mechanisms |
 
 ## Driver
 
@@ -315,6 +317,24 @@ model does). Then a client that waits for a picture right after
 submitting it (FFmpeg's MPEG-2 B pictures, single-threaded low-delay
 H.264) costs the 200 ms stall and a flush per picture, and the driver
 needs an end-of-picture marker instead.
+
+## PS3 SPU programs
+
+`tools/ps3-spe-test` starts unmodified PS3 SPU ELFs on the card
+(`ps3spe.hpp`: arguments, mailboxes, card memory). `make` builds the basic
+tests, `make decoders` FFmpeg and dav1d with their SPE jobs sent to the card
+(needs the PS3 tree, `PS3=`):
+
+    ./mbox-test spu_offload.elf spu_wave.elf
+    ./atomic-test atomic_spu.elf        # lock lines, host coherence
+    ./ls-limit atomic_spu.elf           # largest image the loader starts
+    PS3_SPU_DIR=card PS3_SPES=4 ./ffmpeg-check.sh ./ffmpeg-card stream...
+    PS3_SPU_DIR=. ./dav1d-check.sh ./dav1d-card stream.ivf...
+
+Results and rules for porting: docs/ps3-spe-code.md of the spursengine
+repository. FFmpeg decodes only progressive CABAC H.264 without weighted
+prediction on the SPEs (x264: weightp=0:weightb=0:direct=spatial), the check
+fails if a picture did not reach the card.
 
 ## Testing without a card
 
