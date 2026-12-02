@@ -17,7 +17,7 @@ repository (`docs/hardware.md`, `boot.md`, `host-protocol.md`, `runtime.md`,
 | `include/uapi/linux/spurs.h` | user interface: ioctls, command and transfer buffers |
 | `lib/` | libspurs: SP3 runtime access, hardware video decoding and encoding (`spurs.h`, `spurs_vdec.h`, `spurs_venc.h`) |
 | `spu/` | SPU programs for the card runtime: `vdec/vdec.elf` and `venc/venc.elf`, the decoder and encoder control programs |
-| `va/` | VA-API driver `spurs_drv_video.so` (MPEG-2, H.264 decoding through libspurs) |
+| `va/` | VA-API driver `spurs_drv_video.so` (MPEG-2, H.264 decoding and encoding through libspurs) |
 | `sim/` | card simulator for testing without hardware (`SPURS_SIM=.../libspurs-sim.so`) |
 | `tools/spurs-bringup/` | card bring-up and test tool, with a minimal SPU test program |
 | `tools/spurs-vdec-test/` | decodes a stream on the card and compares every picture with libavcodec |
@@ -123,8 +123,8 @@ progressive and interlaced, on the card.
 ## VA-API driver
 
 `va/` (`make -C va`, `LIBVA_DRIVER_NAME=spurs LIBVA_DRIVERS_PATH=<repo>/va`):
-MPEG-2 Simple / Main and H.264 Constrained Baseline / Main / High, VLD, up
-to 1920x1088, for the decoder units the card has. The hardware decoders
+MPEG-2 Simple / Main and H.264 Constrained Baseline / Main / High, VLD and
+EncSlice, up to 1920x1088, for the codec units the card has. The hardware decoders
 parse the bitstream themselves, so each VA picture (field) is turned back
 into an access unit: H.264 SPS / PPS and MPEG-2 sequence / picture / quant
 matrix headers are rebuilt from the VA-API parameters in front of the
@@ -143,6 +143,85 @@ with each new sequence and such a restart.
 `make -C va check` decodes MPEG-2 and H.264 streams with FFmpeg through the
 driver and the card simulator (Xvfb for the VA display) and compares every
 picture with libavcodec.
+
+### Encoding
+
+`VAEntrypointEncSlice` for the same profiles, on the card's encoders
+(libspurs `spurs_venc`), 320x240 to 1920x1088, progressive, NV12. The
+encoders choose the picture types and write SPS / PPS / SEI and sequence /
+GOP headers themselves, so the configuration offers: rate control CBR and
+VBR (no CQP, clients must give a bit rate), no packed headers, one L0 and
+no L1 reference (clients code I and P pictures in display order; FFmpeg
+then disables B frames) and one slice.
+
+- The sequence and misc parameters give the `spurs_venc` configuration:
+  size (H.264 right / bottom cropping), frame rate (misc FrameRate, else
+  the VUI timing or the MPEG-2 frame_rate), CBR rate or VBR peak with the
+  target percentage, H.264 profile from the config, level_idc 11..41 (else
+  the smallest that fits), CABAC / CAVLC, MPEG-2 level 4 / 6 / 8, aspect.
+  The I picture distance is the largest divisor of intra_period the
+  encoder takes (H.264 up to 1023, MPEG-2 up to 18: FFmpeg's MPEG-2 default
+  `-g 120` gives I pictures every 15), so each I picture of the client is
+  one of the stream; H.264 I pictures are all IDR. HRD / VBV sizes are the
+  encoder's own for the level.
+- One hardware stream per context, reopened when these parameters change.
+  `vaEndPicture` copies the input surface to the card with a tag as PTS; a
+  thread per context puts each coded picture into the coded buffer its tag
+  names (one segment, the first of a stream with the headers). An I / IDR
+  picture where the encoder would code a P picture ends the stream; the
+  next one starts with it.
+- The encoder outputs a picture only when the fourth after it has arrived.
+  A coded buffer waited for (`vaSyncBuffer`, `vaMapBuffer`) that can not
+  come out otherwise ends the stream after 20 ms without a new picture:
+  a stream shorter than the encoders' 4 pictures is padded with grey
+  pictures whose output is dropped, the next picture starts a new stream
+  with an IDR picture. FFmpeg needs `-async_depth 8` (or more) to keep
+  enough pictures in flight, then only the end of the input pays this. Its
+  default of 2 ends a stream every 2 pictures: correct output, but an IDR
+  picture every 2 pictures and much lower speed (measured below).
+- VA-API passes no colour description: the encoders write libspurs' DVD /
+  HD DVD rule (BT.709 above 576 lines, BT.601 below), the input should be
+  converted with that matrix. MPEG-2 streams say Main profile, H.264
+  Constrained Baseline streams say Baseline (profile_idc 66 without
+  constraint_set1_flag).
+- FFmpeg writes H.264 extradata only from packed headers, and its Matroska
+  muxer needs it for the header: write Annex B (`-f h264`) and remux
+  (`-c copy`). MPEG-2 goes into Matroska directly.
+
+`va/test/enc-check.sh` (on the card, with an FFmpeg with VA-API, lavfi and
+the psnr filter) encodes testsrc2 with temporal noise in both codecs, CBR
+and VBR, at CIF, 720x576 and 1920x1080 (250 pictures) and 1..3 picture
+clips, decodes with libavcodec and compares with the source. Measured on
+an MHX-C1 with FFmpeg 9.0.2, `-async_depth 8`:
+
+| Codec | Size | Rate control, kbit/s | Bit rate | Luma PSNR | Pictures/s |
+|---|---|---|---|---|---|
+| H.264 | 352x288 | CBR 1000 / VBR 1000 (peak 2000) | 1008 / 1044 | 36.9 dB | 300 |
+| MPEG-2 | 352x288 | CBR 2000 / VBR 2000 (4000) | 1987 / 1987 | 36.6 dB | 340 |
+| H.264 | 720x576 | CBR 4000 / VBR 4000 (8000) | 4031 / 4042 | 37.2 dB | 148 |
+| MPEG-2 | 720x576 | CBR 6000 / VBR 6000 (12000) | 5994 / 5994 | 37.0 dB | 145 |
+| H.264 | 1920x1080 | CBR 8000 / VBR 8000 (16000) | 8042 / 8440 | 36.7 dB | 37 |
+| MPEG-2 | 1920x1080 | CBR 15000 / VBR 15000 (30000) | 14997 / 15000 | 36.7 dB | 36 |
+
+Speed by `-async_depth` (testsrc2 without noise, null output, AMD FX-6100
+host), H.264 / MPEG-2 pictures/s:
+
+| Size | 2 (FFmpeg default) | 5 | 8 | 16 |
+|---|---|---|---|---|
+| 720x576 | 29 / 32 | 72 / 77 | 169 / 160 | 167 / 145 |
+| 1920x1080 | 9.0 / 9.8 | 18 / 19 | 33 / 36 | 35 / 38 |
+
+With 5 the oldest picture can come out, but the encoder idles while the
+client waits for it; 8 keeps it busy (the libspurs limit is 180 / 161 and
+39 / 37 pictures/s). H.264 from Annex B remuxes into Matroska with
+`-c copy`.
+
+Clips of 1, 2 and 3 pictures come out complete. Every FFmpeg I / IDR
+picture is a key picture of the stream (`-g 30`, `-g 120`). Also checked:
+H.264 1912x1080 and 850x480 (cropped), 720x480 at 29.97 fps, Constrained
+Baseline, Main with CAVLC, 1280x720 at 50 fps, 320x240; MPEG-2 704x480 at
+29.97 fps, 1280x720 at 59.94 fps, 1440x1080 High-1440. MPEG-2 widths that
+are no multiple of 16 and sizes below 320x240 are refused.
 
 Open until the card is tested: whether the hardware decoder finishes a
 picture only when the next start code arrives (the simulator's decoder

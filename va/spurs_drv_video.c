@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * spurs_drv_video: VA-API driver for the SpursEngine's MPEG-2 and H.264
- * hardware decoders, through libspurs.
+ * hardware decoders and encoders, through libspurs.
  *
  * Surfaces are NV12 in host memory (memfd, exported as DMABuf through
- * udmabuf); decoding is in decode.c, the stream headers in bitstream.c.
+ * udmabuf); decoding is in decode.c, the stream headers in bitstream.c,
+ * encoding in encode.c.
  *
  * Copyright © 2026, René Rebe <rene@exactco.de>
  */
@@ -94,19 +95,32 @@ void drv_wait(struct drv *drv, uint64_t ms)
 	pthread_cond_timedwait(&drv->cond, &drv->lock, &ts);
 }
 
-static int profile_supported(struct drv *drv, VAProfile p)
+/* the codec units a profile and entry point need */
+static uint32_t units_needed(VAProfile p, VAEntrypoint ep)
 {
 	switch (p) {
 	case VAProfileMPEG2Simple:
 	case VAProfileMPEG2Main:
-		return !!(drv->units & 2);
+		return ep == VAEntrypointVLD ? 2 : ep == VAEntrypointEncSlice ? 4 : 0;
 	case VAProfileH264ConstrainedBaseline:
 	case VAProfileH264Main:
 	case VAProfileH264High:
-		return !!(drv->units & 1);
+		return ep == VAEntrypointVLD ? 1 : ep == VAEntrypointEncSlice ? 8 : 0;
 	default:
 		return 0;
 	}
+}
+
+static int supported(struct drv *drv, VAProfile p, VAEntrypoint ep)
+{
+	uint32_t u = units_needed(p, ep);
+
+	return u && (drv->units & u);
+}
+
+static int profile_supported(struct drv *drv, VAProfile p)
+{
+	return supported(drv, p, VAEntrypointVLD) || supported(drv, p, VAEntrypointEncSlice);
 }
 
 static VAStatus query_config_profiles(VADriverContextP ctx, VAProfile *list, int *num)
@@ -127,15 +141,27 @@ static VAStatus query_config_profiles(VADriverContextP ctx, VAProfile *list, int
 static VAStatus query_config_entrypoints(VADriverContextP ctx, VAProfile profile, VAEntrypoint *list,
 					 int *num)
 {
+	int n = 0;
+
 	if (!profile_supported(DRV(ctx), profile))
 		return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
-	list[0] = VAEntrypointVLD;
-	*num = 1;
+	if (supported(DRV(ctx), profile, VAEntrypointVLD))
+		list[n++] = VAEntrypointVLD;
+	if (supported(DRV(ctx), profile, VAEntrypointEncSlice))
+		list[n++] = VAEntrypointEncSlice;
+	*num = n;
 	return VA_STATUS_SUCCESS;
 }
 
-static uint32_t attrib_value(VAConfigAttribType type)
+/*
+ * Encoding: the encoders write the headers themselves and choose the
+ * picture types; one L0 reference and none in L1 keep clients at I and P
+ * pictures in display order, one slice per picture.
+ */
+static uint32_t attrib_value(VAEntrypoint ep, VAConfigAttribType type)
 {
+	const int enc = ep == VAEntrypointEncSlice;
+
 	switch (type) {
 	case VAConfigAttribRTFormat:
 		return VA_RT_FORMAT_YUV420;
@@ -144,7 +170,15 @@ static uint32_t attrib_value(VAConfigAttribType type)
 	case VAConfigAttribMaxPictureHeight:
 		return MAX_HEIGHT;
 	case VAConfigAttribDecSliceMode:
-		return VA_DEC_SLICE_MODE_NORMAL;
+		return enc ? VA_ATTRIB_NOT_SUPPORTED : VA_DEC_SLICE_MODE_NORMAL;
+	case VAConfigAttribRateControl:
+		return enc ? VA_RC_CBR | VA_RC_VBR : VA_ATTRIB_NOT_SUPPORTED;
+	case VAConfigAttribEncPackedHeaders:
+		return enc ? VA_ENC_PACKED_HEADER_NONE : VA_ATTRIB_NOT_SUPPORTED;
+	case VAConfigAttribEncMaxRefFrames:
+		return enc ? 1 : VA_ATTRIB_NOT_SUPPORTED;
+	case VAConfigAttribEncMaxSlices:
+		return enc ? 1 : VA_ATTRIB_NOT_SUPPORTED;
 	default:
 		return VA_ATTRIB_NOT_SUPPORTED;
 	}
@@ -157,10 +191,10 @@ static VAStatus get_config_attributes(VADriverContextP ctx, VAProfile profile, V
 
 	if (!profile_supported(DRV(ctx), profile))
 		return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
-	if (entrypoint != VAEntrypointVLD)
+	if (!supported(DRV(ctx), profile, entrypoint))
 		return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
 	for (i = 0; i < num; i++)
-		list[i].value = attrib_value(list[i].type);
+		list[i].value = attrib_value(entrypoint, list[i].type);
 	return VA_STATUS_SUCCESS;
 }
 
@@ -168,24 +202,45 @@ static VAStatus create_config(VADriverContextP ctx, VAProfile profile, VAEntrypo
 			      VAConfigAttrib *list, int num, VAConfigID *id)
 {
 	struct drv *drv = DRV(ctx);
+	uint32_t rc_mode = VA_RC_CBR;
 	struct config *c;
 	int i;
 
 	if (!profile_supported(drv, profile))
 		return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
-	if (entrypoint != VAEntrypointVLD)
+	if (!supported(drv, profile, entrypoint))
 		return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
 	for (i = 0; i < num; i++) {
-		if (list[i].type == VAConfigAttribRTFormat && !(list[i].value & VA_RT_FORMAT_YUV420))
-			return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
-		if (list[i].type == VAConfigAttribDecSliceMode && list[i].value != VA_DEC_SLICE_MODE_NORMAL)
-			return VA_STATUS_ERROR_INVALID_VALUE;
+		uint32_t v = list[i].value;
+
+		switch (list[i].type) {
+		case VAConfigAttribRTFormat:
+			if (!(v & VA_RT_FORMAT_YUV420))
+				return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+			break;
+		case VAConfigAttribDecSliceMode:
+			if (entrypoint != VAEntrypointVLD || v != VA_DEC_SLICE_MODE_NORMAL)
+				return VA_STATUS_ERROR_INVALID_VALUE;
+			break;
+		case VAConfigAttribRateControl:
+			if (entrypoint != VAEntrypointEncSlice || (v != VA_RC_CBR && v != VA_RC_VBR))
+				return VA_STATUS_ERROR_INVALID_VALUE;
+			rc_mode = v;
+			break;
+		case VAConfigAttribEncPackedHeaders:
+			if (entrypoint != VAEntrypointEncSlice || v != VA_ENC_PACKED_HEADER_NONE)
+				return VA_STATUS_ERROR_INVALID_VALUE;
+			break;
+		default:
+			break;
+		}
 	}
 	c = calloc(1, sizeof(*c));
 	if (!c)
 		return VA_STATUS_ERROR_ALLOCATION_FAILED;
 	c->profile = profile;
 	c->entrypoint = entrypoint;
+	c->rc_mode = rc_mode;
 	pthread_mutex_lock(&drv->lock);
 	*id = heap_add(&drv->configs, c);
 	pthread_mutex_unlock(&drv->lock);
@@ -215,25 +270,34 @@ static VAStatus query_config_attributes(VADriverContextP ctx, VAConfigID id, VAP
 					VAEntrypoint *entrypoint, VAConfigAttrib *list, int *num)
 {
 	static const VAConfigAttribType types[] = { VAConfigAttribRTFormat, VAConfigAttribMaxPictureWidth,
-						    VAConfigAttribMaxPictureHeight };
+						    VAConfigAttribMaxPictureHeight, VAConfigAttribRateControl,
+						    VAConfigAttribEncPackedHeaders, VAConfigAttribEncMaxRefFrames,
+						    VAConfigAttribEncMaxSlices };
 	struct drv *drv = DRV(ctx);
 	struct config *c;
 	unsigned int i;
+	uint32_t rc_mode = 0;
+	int n = 0;
 
 	pthread_mutex_lock(&drv->lock);
 	c = heap_get(&drv->configs, id);
 	if (c) {
 		*profile = c->profile;
 		*entrypoint = c->entrypoint;
+		rc_mode = c->rc_mode;
 	}
 	pthread_mutex_unlock(&drv->lock);
 	if (!c)
 		return VA_STATUS_ERROR_INVALID_CONFIG;
 	for (i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
-		list[i].type = types[i];
-		list[i].value = attrib_value(types[i]);
+		uint32_t v = attrib_value(*entrypoint, types[i]);
+
+		if (v == VA_ATTRIB_NOT_SUPPORTED)
+			continue;
+		list[n].type = types[i];
+		list[n++].value = types[i] == VAConfigAttribRateControl ? rc_mode : v;
 	}
-	*num = i;
+	*num = n;
 	return VA_STATUS_SUCCESS;
 }
 
@@ -356,8 +420,8 @@ static VAStatus create_surfaces(VADriverContextP ctx, int width, int height, int
 	return create_surfaces2(ctx, format, width, height, surfaces, num, NULL, 0);
 }
 
-/* NV12 from 16x16 to the decoder maximum, exportable */
-static unsigned int surface_attribs(VASurfaceAttrib *a)
+/* NV12 from 16x16 (encoding 320x240) to the codec maximum, exportable */
+static unsigned int surface_attribs(VASurfaceAttrib *a, int enc)
 {
 	static const struct {
 		VASurfaceAttribType type;
@@ -381,6 +445,10 @@ static unsigned int surface_attribs(VASurfaceAttrib *a)
 		a[i].flags = t[i].flags;
 		a[i].value.type = VAGenericValueTypeInteger;
 		a[i].value.value.i = t[i].value;
+		if (enc && t[i].type == VASurfaceAttribMinWidth)
+			a[i].value.value.i = MIN_ENC_WIDTH;
+		if (enc && t[i].type == VASurfaceAttribMinHeight)
+			a[i].value.value.i = MIN_ENC_HEIGHT;
 	}
 	return sizeof(t) / sizeof(t[0]);
 }
@@ -389,13 +457,16 @@ static VAStatus query_surface_attributes(VADriverContextP ctx, VAConfigID config
 					 unsigned int *num)
 {
 	struct drv *drv = DRV(ctx);
-	unsigned int n = surface_attribs(NULL);
-	void *a;
+	unsigned int n = surface_attribs(NULL, 0);
+	struct config *c;
+	int enc = 0;
 
 	pthread_mutex_lock(&drv->lock);
-	a = heap_get(&drv->configs, config);
+	c = heap_get(&drv->configs, config);
+	if (c)
+		enc = c->entrypoint == VAEntrypointEncSlice;
 	pthread_mutex_unlock(&drv->lock);
-	if (!a)
+	if (!c)
 		return VA_STATUS_ERROR_INVALID_CONFIG;
 	if (!list) {
 		*num = n;
@@ -405,23 +476,54 @@ static VAStatus query_surface_attributes(VADriverContextP ctx, VAConfigID config
 		*num = n;
 		return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
 	}
-	*num = surface_attribs(list);
+	*num = surface_attribs(list, enc);
 	return VA_STATUS_SUCCESS;
 }
 
 static VAStatus get_surface_attributes(VADriverContextP ctx, VAConfigID config, VASurfaceAttrib *list,
 				       unsigned int num)
 {
+	struct drv *drv = DRV(ctx);
 	VASurfaceAttrib all[6];
-	unsigned int i, j, n = surface_attribs(all);
+	struct config *c;
+	unsigned int i, j, n;
+	int enc = 0;
 
-	(void)ctx;
-	(void)config;
+	pthread_mutex_lock(&drv->lock);
+	c = heap_get(&drv->configs, config);
+	if (c)
+		enc = c->entrypoint == VAEntrypointEncSlice;
+	pthread_mutex_unlock(&drv->lock);
+	n = surface_attribs(all, enc);
 	for (i = 0; i < num; i++) {
 		list[i].flags = VA_SURFACE_ATTRIB_NOT_SUPPORTED;
 		for (j = 0; j < n; j++)
 			if (all[j].type == list[i].type)
 				list[i] = all[j];
+	}
+	return VA_STATUS_SUCCESS;
+}
+
+static VAStatus create_encoder(struct drv *drv, VAProfile profile, uint32_t rc_mode, int width, int height,
+			       VAContextID *id)
+{
+	struct enc *e;
+	VAStatus st;
+
+	if (width < MIN_ENC_WIDTH || height < MIN_ENC_HEIGHT)
+		return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
+	st = enc_create(drv, profile, rc_mode, &e);
+	if (st)
+		return st;
+	pthread_mutex_lock(&drv->lock);
+	*id = heap_add(&drv->encoders, e);
+	enc_set_id(e, *id);
+	if (*id == VA_INVALID_ID)
+		enc_detach(e);
+	pthread_mutex_unlock(&drv->lock);
+	if (*id == VA_INVALID_ID) {
+		enc_destroy(e);
+		return VA_STATUS_ERROR_ALLOCATION_FAILED;
 	}
 	return VA_STATUS_SUCCESS;
 }
@@ -432,6 +534,8 @@ static VAStatus create_context(VADriverContextP ctx, VAConfigID config, int widt
 	struct drv *drv = DRV(ctx);
 	struct config *cfg;
 	VAProfile profile = VAProfileNone;
+	VAEntrypoint ep = VAEntrypointVLD;
+	uint32_t rc_mode = 0;
 	struct ctx *c;
 	VAStatus st;
 
@@ -440,13 +544,18 @@ static VAStatus create_context(VADriverContextP ctx, VAConfigID config, int widt
 	(void)ntargets;
 	pthread_mutex_lock(&drv->lock);
 	cfg = heap_get(&drv->configs, config);
-	if (cfg)
+	if (cfg) {
 		profile = cfg->profile;
+		ep = cfg->entrypoint;
+		rc_mode = cfg->rc_mode;
+	}
 	pthread_mutex_unlock(&drv->lock);
 	if (!cfg)
 		return VA_STATUS_ERROR_INVALID_CONFIG;
 	if (width <= 0 || height <= 0 || width > MAX_WIDTH || height > MAX_HEIGHT)
 		return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
+	if (ep == VAEntrypointEncSlice)
+		return create_encoder(drv, profile, rc_mode, width, height, id);
 	st = ctx_create(drv, profile, &c);
 	if (st)
 		return st;
@@ -467,6 +576,7 @@ static VAStatus destroy_context(VADriverContextP ctx, VAContextID id)
 {
 	struct drv *drv = DRV(ctx);
 	struct ctx *c;
+	struct enc *e;
 
 	pthread_mutex_lock(&drv->lock);
 	c = heap_get(&drv->contexts, id);
@@ -474,11 +584,17 @@ static VAStatus destroy_context(VADriverContextP ctx, VAContextID id)
 		heap_del(&drv->contexts, id);
 		ctx_detach(c);
 	}
+	e = heap_get(&drv->encoders, id);
+	if (e) {
+		heap_del(&drv->encoders, id);
+		enc_detach(e);
+	}
 	pthread_mutex_unlock(&drv->lock);
-	if (!c)
-		return VA_STATUS_ERROR_INVALID_CONTEXT;
-	ctx_destroy(c);
-	return VA_STATUS_SUCCESS;
+	if (c)
+		ctx_destroy(c);
+	if (e)
+		enc_destroy(e);
+	return c || e ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_INVALID_CONTEXT;
 }
 
 static uint32_t buffer_new(struct drv *drv, VABufferType type, unsigned int size, unsigned int num,
@@ -494,7 +610,7 @@ static uint32_t buffer_new(struct drv *drv, VABufferType type, unsigned int size
 	b->size = size;
 	b->num = b->alloc_num = num;
 	b->derived = derived;
-	if (derived == VA_INVALID_ID) {
+	if (derived == VA_INVALID_ID && type != VAEncCodedBufferType) {
 		b->data = malloc(total ? total : 1);
 		if (!b->data) {
 			free(b);
@@ -556,9 +672,18 @@ static VAStatus map_buffer(VADriverContextP ctx, VABufferID id, void **p)
 {
 	struct drv *drv = DRV(ctx);
 	struct buffer *b;
+	VAStatus st;
 
 	pthread_mutex_lock(&drv->lock);
 	b = heap_get(&drv->buffers, id);
+	if (b && b->type == VAEncCodedBufferType) {
+		/* a lost picture maps as an empty segment */
+		st = coded_wait(drv, id, VA_TIMEOUT_INFINITE);
+		b = heap_get(&drv->buffers, id);
+		*p = b ? &b->seg : NULL;
+		pthread_mutex_unlock(&drv->lock);
+		return st == VA_STATUS_ERROR_ENCODING_ERROR ? VA_STATUS_SUCCESS : st;
+	}
 	*p = b ? buffer_mem(drv, b) : NULL;
 	pthread_mutex_unlock(&drv->lock);
 	if (!b)
@@ -585,6 +710,7 @@ static VAStatus unmap_buffer(VADriverContextP ctx, VABufferID id)
 
 static void buffer_free(struct buffer *b)
 {
+	free(b->seg.buf);
 	free(b->data);
 	free(b);
 }
@@ -625,11 +751,13 @@ static VAStatus begin_picture(VADriverContextP ctx, VAContextID context, VASurfa
 {
 	struct drv *drv = DRV(ctx);
 	struct ctx *c;
+	struct enc *e;
 	VAStatus st;
 
 	pthread_mutex_lock(&drv->lock);
 	c = heap_get(&drv->contexts, context);
-	st = c ? ctx_begin(c, target) : VA_STATUS_ERROR_INVALID_CONTEXT;
+	e = heap_get(&drv->encoders, context);
+	st = c ? ctx_begin(c, target) : e ? enc_begin(e, target) : VA_STATUS_ERROR_INVALID_CONTEXT;
 	pthread_mutex_unlock(&drv->lock);
 	return st;
 }
@@ -639,16 +767,18 @@ static VAStatus render_picture(VADriverContextP ctx, VAContextID context, VABuff
 	struct drv *drv = DRV(ctx);
 	VAStatus st = VA_STATUS_SUCCESS;
 	struct ctx *c;
+	struct enc *e;
 	int i;
 
 	pthread_mutex_lock(&drv->lock);
 	c = heap_get(&drv->contexts, context);
-	if (!c)
+	e = heap_get(&drv->encoders, context);
+	if (!c && !e)
 		st = VA_STATUS_ERROR_INVALID_CONTEXT;
-	for (i = 0; c && !st && i < num; i++) {
+	for (i = 0; !st && i < num; i++) {
 		struct buffer *b = heap_get(&drv->buffers, buffers[i]);
 
-		st = b ? ctx_render(c, b) : VA_STATUS_ERROR_INVALID_BUFFER;
+		st = !b ? VA_STATUS_ERROR_INVALID_BUFFER : c ? ctx_render(c, b) : enc_render(e, b);
 	}
 	pthread_mutex_unlock(&drv->lock);
 	return st;
@@ -658,11 +788,13 @@ static VAStatus end_picture(VADriverContextP ctx, VAContextID context)
 {
 	struct drv *drv = DRV(ctx);
 	struct ctx *c;
+	struct enc *e;
 	VAStatus st;
 
 	pthread_mutex_lock(&drv->lock);
 	c = heap_get(&drv->contexts, context);
-	st = c ? ctx_end(c) : VA_STATUS_ERROR_INVALID_CONTEXT;
+	e = heap_get(&drv->encoders, context);
+	st = c ? ctx_end(c) : e ? enc_end(e) : VA_STATUS_ERROR_INVALID_CONTEXT;
 	pthread_mutex_unlock(&drv->lock);
 	return st;
 }
@@ -971,6 +1103,17 @@ static VAStatus terminate(VADriverContextP ctx)
 		ctx_destroy(c);
 		pthread_mutex_lock(&drv->lock);
 	}
+	for (i = 0; i < drv->encoders.n; i++) {
+		struct enc *e = drv->encoders.obj[i];
+
+		if (!e)
+			continue;
+		drv->encoders.obj[i] = NULL;
+		enc_detach(e);
+		pthread_mutex_unlock(&drv->lock);
+		enc_destroy(e);
+		pthread_mutex_lock(&drv->lock);
+	}
 	for (i = 0; i < drv->surfaces.n; i++)
 		if (drv->surfaces.obj[i])
 			surface_free(drv->surfaces.obj[i]);
@@ -983,6 +1126,7 @@ static VAStatus terminate(VADriverContextP ctx)
 		free(drv->configs.obj[i]);
 	pthread_mutex_unlock(&drv->lock);
 	free(drv->contexts.obj);
+	free(drv->encoders.obj);
 	free(drv->surfaces.obj);
 	free(drv->buffers.obj);
 	free(drv->images.obj);
@@ -1161,8 +1305,13 @@ static VAStatus query_processing_rate(VADriverContextP ctx, VAConfigID config,
 
 static VAStatus sync_buffer(VADriverContextP ctx, VABufferID id, uint64_t timeout_ns)
 {
-	(void)ctx; (void)id; (void)timeout_ns;
-	return VA_STATUS_ERROR_UNIMPLEMENTED;
+	struct drv *drv = DRV(ctx);
+	VAStatus st;
+
+	pthread_mutex_lock(&drv->lock);
+	st = coded_wait(drv, id, timeout_ns);
+	pthread_mutex_unlock(&drv->lock);
+	return st;
 }
 
 static VAStatus copy(VADriverContextP ctx, VACopyObject *dst, VACopyObject *src, VACopyOption option)
@@ -1259,10 +1408,10 @@ __attribute__((visibility("default"))) VAStatus VA_DRIVER_INIT_FUNC(VADriverCont
 		if (!ret && info.fw_state != SPURS_FW_RUNNING)
 			ret = -EIO;
 	}
-	drv->units = info.units & 3;
+	drv->units = info.units & 15;
 	if (ret || !drv->units) {
 		fprintf(stderr, "spurs_drv_video: SpursEngine %s\n",
-			ret ? spurs_strerror(ret) : "without video decoders");
+			ret ? spurs_strerror(ret) : "without video codecs");
 		spurs_close(drv->s);
 		free(drv);
 		return VA_STATUS_ERROR_UNKNOWN;
@@ -1274,6 +1423,7 @@ __attribute__((visibility("default"))) VAStatus VA_DRIVER_INIT_FUNC(VADriverCont
 	pthread_condattr_destroy(&ca);
 	drv->configs.base = ID_CONFIG;
 	drv->contexts.base = ID_CONTEXT;
+	drv->encoders.base = ID_ENCODER;
 	drv->surfaces.base = ID_SURFACE;
 	drv->buffers.base = ID_BUFFER;
 	drv->images.base = ID_IMAGE;
@@ -1283,8 +1433,8 @@ __attribute__((visibility("default"))) VAStatus VA_DRIVER_INIT_FUNC(VADriverCont
 	ctx->version_major = VA_MAJOR_VERSION;
 	ctx->version_minor = VA_MINOR_VERSION;
 	ctx->max_profiles = 5;
-	ctx->max_entrypoints = 1;
-	ctx->max_attributes = 3;
+	ctx->max_entrypoints = 2;
+	ctx->max_attributes = 7;
 	ctx->max_image_formats = 1;
 	ctx->max_subpic_formats = 1;	/* libva requires one, none are offered */
 	ctx->max_display_attributes = 0;

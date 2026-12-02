@@ -9,14 +9,14 @@ LIB	:= ../lib
 override CFLAGS += -Wall -Wextra -fPIC -pthread -fvisibility=hidden -I$(LIB)/include -I../include/uapi \
 	$(shell pkg-config --cflags libva)
 
-OBJS	:= spurs_drv_video.o decode.o bitstream.o
+OBJS	:= spurs_drv_video.o decode.o encode.o bitstream.o
 
 all: spurs_drv_video.so
 
-$(OBJS): spurs_va.h bitstream.h $(LIB)/include/spurs.h $(LIB)/include/spurs_vdec.h
+$(OBJS): spurs_va.h bitstream.h $(LIB)/include/spurs.h $(LIB)/include/spurs_vdec.h $(LIB)/include/spurs_venc.h
 
 spurs_drv_video.so: $(OBJS) $(LIB)/libspurs.a
-	$(CC) -shared -Wl,--no-undefined -Wl,--exclude-libs,ALL -o $@ $(OBJS) $(LIB)/libspurs.a -pthread -ldl
+	$(CC) -shared -Wl,--no-undefined -Wl,--exclude-libs,ALL -o $@ $(OBJS) $(LIB)/libspurs.a -pthread -ldl -lm
 
 $(LIB)/libspurs.a: FORCE
 	$(MAKE) -C $(LIB) CC="$(CC)" libspurs.a
