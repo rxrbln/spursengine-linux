@@ -90,8 +90,8 @@ static struct {
 	uint32_t pic[MAX_SLOTS];
 	unsigned int pic_n, pic_r;
 	uint32_t pic_number;
-	/* output ring: totals mod 2^32 */
-	uint32_t out_written, out_consumed;
+	/* output ring: totals mod 2^32, write position */
+	uint32_t out_written, out_consumed, out_pos;
 } st;
 
 static uint8_t parbuf[VENC_PAR_SIZE] __attribute__((aligned(128)));
@@ -438,7 +438,7 @@ static void write_picture(void)
 /* copy n bytes from card address src to the output ring at its write position (128-aligned) */
 static void copy_out(uint32_t src, uint32_t n)
 {
-	uint32_t pos = st.out_written % arg.out_size, b = 0;
+	uint32_t pos = st.out_pos, b = 0;
 
 	while (n) {
 		uint32_t k = n < COPY ? n : COPY;
@@ -498,15 +498,17 @@ static int output_packet(void)
 
 		memset(evt, 0, VENC_EVT_HDR);
 		evt[1] = m[3];
-		evt[2] = (st.out_written + (ea1 & 15)) % arg.out_size;
+		evt[2] = st.out_pos + (ea1 & 15);
 		evt[3] = m[9];
 		copy_out(ea1 & ~15u, chunk_read(ea1, m[9]));
 		st.out_written += n1;
+		st.out_pos = (st.out_pos + n1) % arg.out_size;
 		if (s2) {
-			evt[4] = (st.out_written + (ea2 & 15)) % arg.out_size;
+			evt[4] = st.out_pos + (ea2 & 15);
 			evt[5] = s2;
 			copy_out(ea2 & ~15u, chunk_read(ea2, s2));
 			st.out_written += n2;
+			st.out_pos = (st.out_pos + n2) % arg.out_size;
 		}
 		evt[6] = st.out_written;
 	} else {
@@ -647,7 +649,7 @@ static void progress(void)
 		;
 	if (st.state == ENDED && !st.comp_n) {
 		memset(evt, 0, VENC_EVT_HDR);
-		host_event(VENC_EVT_END, st.pic_number, 0, 16);
+		host_event(VENC_EVT_END, st.pic_number, st.poll, 16);
 		st.state = IDLE;
 		st.flush = 0;
 		st.req_n = st.req_r = 0;

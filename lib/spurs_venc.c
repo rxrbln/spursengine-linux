@@ -677,6 +677,9 @@ static void *rx_thread(void *arg)
 		case VENC_EVT_END:
 			e->ends++;
 			e->ends_rx++;
+			if (getenv("SPURS_VENC_DEBUG"))
+				fprintf(stderr, "libspurs: encoder end after %u pictures%s\n", spurs_be32(m + 4),
+					spurs_be32(m + 8) ? ", queues polled" : "");
 			break;
 		case VENC_EVT_STATUS:
 			e->nstatus++;

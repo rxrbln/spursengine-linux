@@ -63,7 +63,7 @@
 #define VENC_EVT_TAKEN		2	/* [1] slot, [2] picture number */
 #define VENC_EVT_PACKET		3	/* [1] picture number, [2] ring offset, [3] size, [4] offset 2, [5] size 2,
 					   [6] ring bytes written in total, +0x20 the completion message */
-#define VENC_EVT_END		4	/* everything up to the end of stream is out */
+#define VENC_EVT_END		4	/* everything up to the end of stream is out; [1] pictures, [2] queues polled (no op 0x4f) */
 #define VENC_EVT_STATUS		5	/* [1] [2] encoder status message words 3, 4 */
 #define VENC_EVT_VERSION	6	/* [1] [2] encoder firmware version */
 #define VENC_EVT_ERROR		7	/* [1] program error, [2] SP3 result or detail; the program ends */
