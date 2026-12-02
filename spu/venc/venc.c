@@ -477,7 +477,8 @@ static int output_packet(void)
 
 	for (i = 0; i < STREAM_MEMS && enc.stream_h[i] != m[4]; i++)
 		;
-	if (i == STREAM_MEMS) {
+	/* word 15 = 4: no output picture, no stream buffer (handle 0) */
+	if (m[15] != 4 && i == STREAM_MEMS) {
 		fail(VENC_ERR_PROTOCOL, m[4]);
 		return 0;
 	}
@@ -517,10 +518,12 @@ static int output_packet(void)
 	evt[0] = VENC_EVT_PACKET;
 	queue_send(arg.evt_q, evt, VENC_EVT_SIZE);
 
-	w[0] = m[4];
-	w[1] = 0;
-	w[2] = enc.w16;
-	enc_cmd(ENC_RELEASE, w, 3);
+	if (m[15] != 4) {
+		w[0] = m[4];
+		w[1] = 0;
+		w[2] = enc.w16;
+		enc_cmd(ENC_RELEASE, w, 3);
+	}
 	st.comp_r = (st.comp_r + 1) % MAX_COMP;
 	st.comp_n--;
 	return 1;
@@ -607,8 +610,6 @@ static void host_message(void)
 			fail(VENC_ERR_PROTOCOL, msg[1]);
 			break;
 		}
-		if (st.state == IDLE)
-			encoder_start();
 		st.pic[(st.pic_r + st.pic_n) % MAX_SLOTS] = msg[1];
 		st.pic_n++;
 		break;
@@ -626,6 +627,9 @@ static void host_message(void)
 
 static void progress(void)
 {
+	/* a sequence starts with its first picture, also one sent while the last one ended */
+	if (!st.quit && st.state == IDLE && st.pic_n)
+		encoder_start();
 	while (!st.quit && st.state == ENCODING && st.req_n && st.pic_n)
 		write_picture();
 	if (st.state == IDLE && st.flush) {

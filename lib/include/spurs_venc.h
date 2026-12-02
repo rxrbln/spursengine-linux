@@ -40,14 +40,13 @@ struct spurs_venc_config {
 	int profile;			/* H.264 profile_idc 66, 77, 100 (0 = 100) */
 	int level;			/* H.264 level_idc, MPEG-2 level 8 ML, 6 High-1440, 4 High; 0 = smallest fitting */
 	int cavlc;			/* H.264: CAVLC instead of CABAC (Baseline always) */
-	int transform_8x8;		/* H.264 High */
 	int closed_gop;			/* MPEG-2 */
 	int intra_dc_precision;		/* MPEG-2: 0..2 = 8..10 bit */
 	int interlaced;			/* H.264 field pictures, MPEG-2 interlaced frame pictures */
 	int bottom_field_first;
 	int aspect;			/* display aspect: 0 square pixels, 2 4:3, 3 16:9 */
 	uint32_t slots;			/* card input pictures, 0 = 3 */
-	uint32_t output_size;		/* card output ring, 0 = 4 MiB */
+	uint32_t output_size;		/* card output ring, at least 2 MiB, 0 = 4 MiB */
 };
 
 struct spurs_venc_frame {
@@ -69,9 +68,10 @@ struct spurs_venc_packet {
 int spurs_venc_open(struct spurs *s, const struct spurs_venc_config *cfg, struct spurs_venc **out);
 void spurs_venc_close(struct spurs_venc *e);
 
-/* one picture; blocks while every card input slot is in use */
+/* one picture; blocks while every card input slot is in use or the previous stream is still ending (one caller thread) */
 int spurs_venc_encode(struct spurs_venc *e, const struct spurs_venc_frame *f);
-/* end of stream: everything sent is coded, then get_packet reports the end */
+/* end of stream: everything sent is coded, then get_packet reports the end;
+ * a stream needs at least 4 pictures, shorter ones end without output (hardware, measured) */
 int spurs_venc_flush(struct spurs_venc *e);
 /* 0 packet, 1 end of stream (after a flush), -ETIMEDOUT or another error; timeout_ms < 0 waits forever */
 int spurs_venc_get_packet(struct spurs_venc *e, int timeout_ms, struct spurs_venc_packet *p);

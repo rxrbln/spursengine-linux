@@ -56,6 +56,8 @@ struct spurs_venc {
 	struct spurs_venc_packet *pkts;
 	unsigned int npkts, pkts_alloc;
 	int ready, ends, error, quit;
+	unsigned int flushes, ends_rx;	/* a new stream starts when the last one is out */
+	int in_stream;
 	uint64_t version, last_status;
 	unsigned int nstatus;
 	uint32_t reply[17];
@@ -236,7 +238,7 @@ static int build_h264(struct spurs_venc *e, uint8_t *p, uint8_t *fsi, uint32_t f
 		put(p, 0x94, (e->coded_h - c->height) / crop_y);
 	}
 	put(p, 0x98, 1);
-	put(p, 0xac, profile == 100 && c->transform_8x8);
+	/* P+0xac transform_8x8_mode_flag: the firmware writes 0 whatever it gets (measured) */
 	put(p, 0xb8, cabac);
 	put(p, 0xbc, il);		/* bottom_field_pic_order_in_frame_present_flag */
 	/* VUI */
@@ -520,18 +522,27 @@ static void classify(struct spurs_venc *e, struct spurs_venc_packet *p)
 	}
 }
 
+/* lock held: the PTS remembered for a picture number, forgotten */
+static int64_t take_pts(struct spurs_venc *e, uint32_t number)
+{
+	unsigned int i;
+	int64_t pts;
+
+	for (i = 0; i < e->npts && e->pts[i].number != number; i++)
+		;
+	if (i == e->npts)
+		return 0;
+	pts = e->pts[i].pts;
+	e->pts[i] = e->pts[--e->npts];
+	return pts;
+}
+
 /* lock held: the PTS of a coded picture, and its DTS from the input order */
 static void timestamps(struct spurs_venc *e, struct spurs_venc_packet *p)
 {
 	const unsigned int delay = e->cfg.bframes ? 1 : 0;
-	unsigned int i;
 
-	for (i = 0; i < e->npts && e->pts[i].number != p->number; i++)
-		;
-	if (i < e->npts) {
-		p->pts = e->pts[i].pts;
-		e->pts[i] = e->pts[--e->npts];
-	}
+	p->pts = take_pts(e, p->number);
 	if (e->coded < delay) {
 		p->dts = e->first_pts - (delay - e->coded) * e->step;
 	} else if (e->in_n) {
@@ -601,6 +612,7 @@ static void packet_event(struct spurs_venc *e, const uint8_t *m, uint8_t **bounc
 		e->error = ret > 0 ? -EIO : ret;
 	} else if (p.completion[15] == 4) {
 		free(p.data);		/* "no output picture" */
+		take_pts(e, p.number);
 	} else {
 		if (e->npkts == e->pkts_alloc) {
 			unsigned int n = e->pkts_alloc ? 2 * e->pkts_alloc : 16;
@@ -664,6 +676,7 @@ static void *rx_thread(void *arg)
 			break;
 		case VENC_EVT_END:
 			e->ends++;
+			e->ends_rx++;
 			break;
 		case VENC_EVT_STATUS:
 			e->nstatus++;
@@ -803,7 +816,8 @@ int spurs_venc_open(struct spurs *s, const struct spurs_venc_config *cfg, struct
 	e->nslots = cfg->slots ? cfg->slots : 3;
 	e->out_size = cfg->output_size ? (cfg->output_size + VENC_ALIGN - 1) & ~(VENC_ALIGN - 1) : 4 << 20;
 	e->in_size = VENC_PAR_SIZE + e->nslots * e->slot_size;
-	if (!ret && (e->nslots > 32 || e->out_size < 1 << 16))
+	/* a coded picture fills at most one 2 MiB stream buffer (create request word 2) */
+	if (!ret && (e->nslots > 32 || e->out_size < 2 << 20))
 		ret = -EINVAL;
 	if (!ret && (!(e->slot_busy = calloc(e->nslots, 1)) || !(e->stage = malloc(e->slot_size))))
 		ret = -ENOMEM;
@@ -956,7 +970,8 @@ int spurs_venc_encode(struct spurs_venc *e, const struct spurs_venc_frame *f)
 	for (;;) {
 		for (slot = 0; slot < e->nslots && e->slot_busy[slot]; slot++)
 			;
-		if (slot < e->nslots || e->error)
+		/* after a flush, the next stream waits until the last one is out */
+		if ((slot < e->nslots && e->ends_rx == e->flushes) || e->error)
 			break;
 		ret = wait_cond(e, NULL);
 		if (ret)
@@ -966,6 +981,14 @@ int spurs_venc_encode(struct spurs_venc *e, const struct spurs_venc_frame *f)
 		ret = e->error;
 	if (!ret)
 		e->slot_busy[slot] = 1;
+	if (!ret && !e->in_stream) {
+		/* the encoder numbers the pictures of each stream from 0 */
+		e->in_stream = 1;
+		e->sent = 0;
+		e->coded = 0;
+		e->npts = 0;
+		e->in_n = 0;
+	}
 	pthread_mutex_unlock(&e->lock);
 	if (ret)
 		return ret;
@@ -1001,6 +1024,10 @@ int spurs_venc_flush(struct spurs_venc *e)
 
 	pthread_mutex_lock(&e->lock);
 	ret = e->error ? e->error : send_cmd(e, VENC_CMD_FLUSH, 0);
+	if (!ret) {
+		e->flushes++;
+		e->in_stream = 0;
+	}
 	pthread_mutex_unlock(&e->lock);
 	return ret > 0 ? -EIO : ret;
 }
@@ -1020,12 +1047,7 @@ int spurs_venc_get_packet(struct spurs_venc *e, int timeout_ms, struct spurs_ven
 		memmove(e->pkts, e->pkts + 1, --e->npkts * sizeof(*e->pkts));
 		ret = 0;
 	} else if (e->ends) {
-		/* a new stream starts at picture 0 */
 		e->ends--;
-		e->sent = 0;
-		e->coded = 0;
-		e->npts = 0;
-		e->in_n = 0;
 		ret = 1;
 	} else if (!ret) {
 		ret = e->error;

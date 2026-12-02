@@ -195,10 +195,12 @@ static void usage(void)
 		"  -p IDC        H.264 profile_idc (100)\n"
 		"  -l IDC        level (0 = auto)\n"
 		"  -c            H.264 CAVLC\n"
-		"  -8            H.264 8x8 transform\n"
 		"  -I            interlaced (-I -I bottom field first)\n"
 		"  -N            NV12 input to the card (converted here)\n"
 		"  -P DB         fail when the average luma PSNR is below DB\n"
+		"  -S N          N streams of -n pictures each, one encoder open\n"
+		"  -O KB         card output ring size\n"
+		"  -Q N          card input slots\n"
 		"  -D            throughput: no decoding, eight input pictures reused\n"
 		"  -v            per-picture output\n");
 	exit(2);
@@ -207,7 +209,7 @@ static void usage(void)
 int main(int argc, char **argv)
 {
 	const char *in_name = NULL, *out_name = NULL;
-	unsigned int frames = 50, n, w, h;
+	unsigned int frames = 50, streams = 1, total = 0, n, w, h;
 	double min_avg = 0;
 	struct spurs *s;
 	struct timespec t0, t1;
@@ -223,7 +225,7 @@ int main(int argc, char **argv)
 	cfg.fps_den = 1;
 	cfg.gop = 15;
 	cfg.bframes = 2;
-	while ((opt = getopt(argc, argv, "s:r:n:i:o:b:m:g:B:p:l:c8INP:vD")) != -1) {
+	while ((opt = getopt(argc, argv, "s:r:n:i:o:b:m:g:B:p:l:cINP:vDS:O:Q:")) != -1) {
 		switch (opt) {
 		case 's':
 			if (sscanf(optarg, "%ux%u", &cfg.width, &cfg.height) != 2)
@@ -245,12 +247,14 @@ int main(int argc, char **argv)
 		case 'p': cfg.profile = atoi(optarg); break;
 		case 'l': cfg.level = atoi(optarg); break;
 		case 'c': cfg.cavlc = 1; break;
-		case '8': cfg.transform_8x8 = 1; break;
 		case 'I': cfg.bottom_field_first = cfg.interlaced; cfg.interlaced = 1; break;
 		case 'N': nv12 = 1; break;
 		case 'P': min_avg = atof(optarg); break;
 		case 'v': verbose = 1; break;
 		case 'D': nodecode = 1; break;
+		case 'S': streams = atoi(optarg); break;
+		case 'O': cfg.output_size = atoi(optarg) * 1024; break;
+		case 'Q': cfg.slots = atoi(optarg); break;
 		default: usage();
 		}
 	}
@@ -275,17 +279,6 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	{
-		const AVCodec *codec = avcodec_find_decoder(cfg.codec == SPURS_VENC_H264 ? AV_CODEC_ID_H264 :
-							    AV_CODEC_ID_MPEG2VIDEO);
-
-		dec = avcodec_alloc_context3(codec);
-		dec->thread_count = 1;
-		if (avcodec_open2(dec, codec, NULL) < 0)
-			return 1;
-		frame = av_frame_alloc();
-	}
-
 	s = spurs_open(0);
 	if (!s) {
 		perror("spurs_open");
@@ -306,60 +299,76 @@ int main(int argc, char **argv)
 		if (!in)
 			synth(ring[n], w, h, n);
 	}
-	pthread_create(&th, NULL, rx, NULL);
+	frame = av_frame_alloc();
+	nv = nv12 ? malloc(w * h / 2) : NULL;
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 
-	nv = nv12 ? malloc(w * h / 2) : NULL;
-	for (n = 0; n < frames; n++) {
-		struct spurs_venc_frame f;
+	/* each stream: a fresh libavcodec decoder, the encoder restarts after the end */
+	for (n = 0; streams-- && n == total; ) {
+		const AVCodec *codec = avcodec_find_decoder(cfg.codec == SPURS_VENC_H264 ? AV_CODEC_ID_H264 :
+							    AV_CODEC_ID_MPEG2VIDEO);
+		unsigned int end = n + frames;
 
-		buf = nodecode ? ring[n % 8] : malloc(w * h * 3 / 2);
-		if (in) {
-			if (fread(buf, 1, w * h * 3 / 2, in) != w * h * 3 / 2) {
-				if (!nodecode)
-					free(buf);
+		dec = avcodec_alloc_context3(codec);
+		dec->thread_count = 1;
+		if (avcodec_open2(dec, codec, NULL) < 0)
+			return 1;
+		pthread_create(&th, NULL, rx, NULL);
+		for (; n < end; n++) {
+			struct spurs_venc_frame f;
+
+			buf = nodecode ? ring[n % 8] : malloc(w * h * 3 / 2);
+			if (in) {
+				if (fread(buf, 1, w * h * 3 / 2, in) != w * h * 3 / 2) {
+					if (!nodecode)
+						free(buf);
+					break;
+				}
+			} else if (!nodecode) {
+				synth(buf, w, h, n);
+			}
+			memset(&f, 0, sizeof(f));
+			f.data[0] = buf;
+			f.pitch[0] = w;
+			if (nv12) {
+				unsigned int i;
+
+				for (i = 0; i < w * h / 4; i++) {
+					nv[2 * i] = buf[w * h + i];
+					nv[2 * i + 1] = buf[w * h * 5 / 4 + i];
+				}
+				f.data[1] = nv;
+				f.pitch[1] = w;
+			} else {
+				f.data[1] = buf + w * h;
+				f.data[2] = buf + w * h * 5 / 4;
+				f.pitch[1] = f.pitch[2] = w / 2;
+			}
+			f.pts = n;
+			if (!nodecode) {
+				pthread_mutex_lock(&lock);
+				if (npics == pics_alloc) {
+					pics_alloc = pics_alloc ? 2 * pics_alloc : 16;
+					pics = realloc(pics, pics_alloc * sizeof(*pics));
+				}
+				pics[npics].pts = n;
+				pics[npics++].buf = buf;
+				pthread_mutex_unlock(&lock);
+			}
+			ret = spurs_venc_encode(enc, &f);
+			if (ret) {
+				fprintf(stderr, "encode: %s\n", spurs_strerror(ret));
 				break;
 			}
-		} else if (!nodecode) {
-			synth(buf, w, h, n);
 		}
-		memset(&f, 0, sizeof(f));
-		f.data[0] = buf;
-		f.pitch[0] = w;
-		if (nv12) {
-			unsigned int i;
-
-			for (i = 0; i < w * h / 4; i++) {
-				nv[2 * i] = buf[w * h + i];
-				nv[2 * i + 1] = buf[w * h * 5 / 4 + i];
-			}
-			f.data[1] = nv;
-			f.pitch[1] = w;
-		} else {
-			f.data[1] = buf + w * h;
-			f.data[2] = buf + w * h * 5 / 4;
-			f.pitch[1] = f.pitch[2] = w / 2;
-		}
-		f.pts = n;
-		if (!nodecode) {
-			pthread_mutex_lock(&lock);
-			if (npics == pics_alloc) {
-				pics_alloc = pics_alloc ? 2 * pics_alloc : 16;
-				pics = realloc(pics, pics_alloc * sizeof(*pics));
-			}
-			pics[npics].pts = n;
-			pics[npics++].buf = buf;
-			pthread_mutex_unlock(&lock);
-		}
-		ret = spurs_venc_encode(enc, &f);
-		if (ret) {
-			fprintf(stderr, "encode: %s\n", spurs_strerror(ret));
+		total = n;
+		spurs_venc_flush(enc);
+		pthread_join(th, NULL);
+		avcodec_free_context(&dec);
+		if (n < end)
 			break;
-		}
 	}
-	frames = n;
-	spurs_venc_flush(enc);
-	pthread_join(th, NULL);
+	frames = total;
 	clock_gettime(CLOCK_MONOTONIC, &t1);
 
 	{
@@ -394,6 +403,5 @@ int main(int argc, char **argv)
 	free(pics);
 	free(nv);
 	av_frame_free(&frame);
-	avcodec_free_context(&dec);
 	return ok ? 0 : 1;
 }
