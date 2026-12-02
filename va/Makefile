@@ -24,12 +24,15 @@ $(LIB)/libspurs.a: FORCE
 test/va-image-test: test/va-image-test.c
 	$(CC) $(CFLAGS) -o $@ $< $(shell pkg-config --cflags --libs libva libva-x11 x11)
 
+test/yuvcmp: test/yuvcmp.c
+	$(CC) $(CFLAGS) -Wall -o $@ $< -lm
+
 # every picture through FFmpeg, the driver and the card simulator
 check: spurs_drv_video.so test/va-image-test
 	$(MAKE) -C ../sim
 	test/check.sh
 
 clean:
-	rm -f *.o spurs_drv_video.so test/va-image-test
+	rm -f *.o spurs_drv_video.so test/va-image-test test/yuvcmp
 
 .PHONY: all check clean FORCE
