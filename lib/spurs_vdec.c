@@ -13,6 +13,7 @@
 
 #include "spurs_vdec.h"
 #include "spurs_vdec_proto.h"
+#include "vc1.h"
 
 /* the SPU control program, linked in by vdec_elf.S */
 extern const uint8_t spurs_vdec_elf[], spurs_vdec_elf_end[];
@@ -32,14 +33,20 @@ struct spurs_vdec {
 
 	pthread_t rx;
 	int rx_started;
-	pthread_mutex_t lock;
+	pthread_mutex_t lock;		/* what the receiver updates */
 	pthread_cond_t cond;
+	pthread_mutex_t feed_lock;	/* feeders, not held by the receiver: the command queue can drain */
 
 	/* input ring: totals mod 2^32, host offset, the partial last block */
 	uint32_t written, consumed, in_off;
 	uint8_t tail[VDEC_ALIGN];
 	uint8_t *stage;
 	size_t stage_size;
+
+	/* VC-1: the SPU program keeps the ends of as many access units */
+	uint32_t unit_end[VDEC_MAX_UNITS];
+	unsigned int unit_r, unit_w;
+	struct vc1 vc1;
 
 	/* decoded pictures not yet taken */
 	struct spurs_vdec_picture *pics;
@@ -104,13 +111,19 @@ static void picture_event(struct spurs_vdec *d, const uint8_t *m)
 	p->width = spurs_be32(m + 16);
 	p->height = spurs_be32(m + 20);
 	memcpy(p->sideinfo, s, sizeof(p->sideinfo));
-	if (d->codec == SPURS_VDEC_H264) {
+	if (d->codec != SPURS_VDEC_MPEG2) {
 		p->crop_left = si_crop(s, VDEC_SI_CROP_LEFT);
 		p->crop_top = si_crop(s, VDEC_SI_CROP_TOP);
 	}
 	hi = si(s, VDEC_SI_PTS_HI);
 	p->has_pts = hi != VDEC_SI_NONE;
 	p->pts = (uint64_t)(hi & 1) << 32 | si(s, VDEC_SI_PTS_LO);
+	if (d->codec == SPURS_VDEC_VC1) {	/* no PTS in the side info */
+		struct vc1_stamp t = vc1_pop(&d->vc1, si(s, VDEC_SI_TYPE) >= VDEC_SI_TYPE_B ? VC1_B : VC1_REF);
+
+		p->has_pts = t.has_pts;
+		p->pts = t.pts;
+	}
 	p->progressive = si(s, VDEC_SI_PROGRESSIVE) == 1;
 	p->top_field_first = si(s, VDEC_SI_TFF) == 1;
 	p->frame_lost = si(s, VDEC_SI_FRAME_LOST) == 1;
@@ -143,6 +156,9 @@ static void *rx_thread(void *arg)
 			break;
 		case VDEC_EVT_CONSUMED:
 			d->consumed = spurs_be32(m + 4);
+			while (d->unit_r != d->unit_w &&
+			       (int32_t)(d->consumed - d->unit_end[d->unit_r % VDEC_MAX_UNITS]) >= 0)
+				d->unit_r++;
 			break;
 		case VDEC_EVT_PICTURE:
 			if (len >= VDEC_EVT_SIZE)
@@ -213,7 +229,9 @@ static void release_objects(struct spurs_vdec *d)
 static void vdec_free(struct spurs_vdec *d)
 {
 	pthread_mutex_destroy(&d->lock);
+	pthread_mutex_destroy(&d->feed_lock);
 	pthread_cond_destroy(&d->cond);
+	free(d->vc1.q);
 	free(d->pics);
 	free(d->stage);
 	free(d->rbuf);
@@ -252,13 +270,13 @@ int spurs_vdec_open(struct spurs *s, const struct spurs_vdec_config *cfg, struct
 	uint32_t args[VDEC_ARG_WORDS] = { 0 };
 	int ret;
 
-	if (cfg->codec != SPURS_VDEC_MPEG2 && cfg->codec != SPURS_VDEC_H264)
+	if (cfg->codec != SPURS_VDEC_MPEG2 && cfg->codec != SPURS_VDEC_H264 && cfg->codec != SPURS_VDEC_VC1)
 		return -EINVAL;
 	ret = spurs_connect_once(s);
 	if (ret)
 		return ret;
 	ret = spurs_reserve(s, 0, 1000, 1,
-			    cfg->codec == SPURS_VDEC_H264 ? SP3_RESOURCE_VIP : SP3_RESOURCE_VDEC);
+			    cfg->codec == SPURS_VDEC_MPEG2 ? SP3_RESOURCE_VDEC : SP3_RESOURCE_VIP);
 	if (ret == SP3_RC_TIMED_OUT)	/* another session holds the decoder */
 		return -EBUSY;
 	if (ret && ret != 5)		/* 5: this session holds a reservation already */
@@ -277,6 +295,7 @@ int spurs_vdec_open(struct spurs *s, const struct spurs_vdec_config *cfg, struct
 	d->slot_size = (d->max_w + VDEC_ALIGN - 1) / VDEC_ALIGN * VDEC_ALIGN * d->max_h * 3 / 2;
 	d->slot_size = (d->slot_size + VDEC_ALIGN - 1) & ~(VDEC_ALIGN - 1);
 	pthread_mutex_init(&d->lock, NULL);
+	pthread_mutex_init(&d->feed_lock, NULL);
 	{
 		pthread_condattr_t ca;
 
@@ -307,7 +326,8 @@ int spurs_vdec_open(struct spurs *s, const struct spurs_vdec_config *cfg, struct
 	args[6] = d->out_ea;
 	args[7] = d->slot_size;
 	args[8] = d->nslots;
-	args[9] = d->max_w;
+	/* the VC-1 service decodes nothing when created for 720 x 576 or less */
+	args[9] = d->codec == SPURS_VDEC_VC1 && d->max_w <= 720 && d->max_h <= 576 ? 736 : d->max_w;
 	args[10] = d->max_h;
 	ret = spurs_program_run(s, &d->prog, args, VDEC_ARG_WORDS, &d->thread);
 	if (ret)
@@ -360,7 +380,7 @@ static void pes_header(uint8_t *h, int codec, uint64_t pts, int has_pts)
 	h[0] = 0;
 	h[1] = 0;
 	h[2] = 1;
-	h[3] = 0xe0;
+	h[3] = codec == SPURS_VDEC_VC1 ? 0xfd : 0xe0;
 	h[4] = 0;
 	h[5] = 0;
 	h[6] = 0x85;
@@ -378,7 +398,7 @@ static void pes_header(uint8_t *h, int codec, uint64_t pts, int has_pts)
 		h[31] = 0;
 }
 
-/* lock held: copy into the ring from the block holding in_off */
+/* feed_lock held: copy into the ring from the block holding in_off */
 static int ring_write(struct spurs_vdec *d, size_t n)
 {
 	uint32_t block = d->in_off & ~(VDEC_ALIGN - 1), head = d->in_off - block;
@@ -398,56 +418,75 @@ static int ring_write(struct spurs_vdec *d, size_t n)
 	return 0;
 }
 
-/* lock held: one PES packet into the ring, announced with eos */
+/* feed_lock held: one PES packet into the ring, announced with eos */
 static int feed_locked(struct spurs_vdec *d, const void *data, size_t size, uint64_t pts, int has_pts, int eos)
 {
 	size_t n = PES_HEADER + size, head, need;
 	int ret = 0;
 
 	/* keep one block free, so the ring never looks empty when full */
-	while (!d->error && n + VDEC_ALIGN > d->in_size - (d->written - d->consumed)) {
-		if (n + VDEC_ALIGN > d->in_size) {
-			ret = -E2BIG;
-			break;
-		}
+	if (n + VDEC_ALIGN > d->in_size)
+		return -E2BIG;
+	pthread_mutex_lock(&d->lock);
+	while (!d->error && !ret &&
+	       (n + VDEC_ALIGN > d->in_size - (d->written - d->consumed) ||
+		(d->codec == SPURS_VDEC_VC1 && d->unit_w - d->unit_r >= VDEC_MAX_UNITS - 1)))
 		ret = wait_cond(d, NULL);
-		if (ret)
-			break;
-	}
 	if (!ret)
 		ret = d->error;
+	if (!ret && d->codec == SPURS_VDEC_VC1)
+		d->unit_end[d->unit_w++ % VDEC_MAX_UNITS] = d->written + n;
+	pthread_mutex_unlock(&d->lock);
+	if (ret)
+		return ret;
+
 	head = d->in_off & (VDEC_ALIGN - 1);
 	need = head + n;
-	if (!ret && need > d->stage_size) {
+	if (need > d->stage_size) {
 		uint8_t *p = realloc(d->stage, need);
 
-		if (p) {
-			d->stage = p;
-			d->stage_size = need;
-		} else {
-			ret = -ENOMEM;
-		}
+		if (!p)
+			return -ENOMEM;
+		d->stage = p;
+		d->stage_size = need;
 	}
-	if (!ret) {
-		memcpy(d->stage, d->tail, head);
-		pes_header(d->stage + head, d->codec, pts, has_pts);
-		memcpy(d->stage + head + PES_HEADER, data, size);
-		ret = ring_write(d, n);
+	memcpy(d->stage, d->tail, head);
+	pes_header(d->stage + head, d->codec, pts, has_pts);
+	memcpy(d->stage + head + PES_HEADER, data, size);
+	ret = ring_write(d, n);
+	if (ret)
+		return ret;
+	pthread_mutex_lock(&d->lock);
+	d->written += n;
+	pthread_mutex_unlock(&d->lock);
+	return send_cmd(d, VDEC_CMD_DATA, d->written, eos);
+}
+
+/* VC-1: no end of sequence code (the decoder stops at one), no B picture without its references */
+static int feed_vc1(struct spurs_vdec *d, const void *data, size_t size, uint64_t pts, int has_pts)
+{
+	int ret = 0, type = vc1_scan(&d->vc1, data, &size);
+
+	if (!size || (type == VC1_B && d->vc1.refs < 2))
+		return 0;
+	if (type != VC1_NONE) {
+		pthread_mutex_lock(&d->lock);
+		ret = vc1_push(&d->vc1, type, pts, has_pts);
+		pthread_mutex_unlock(&d->lock);
 	}
-	if (!ret) {
-		d->written += n;
-		ret = send_cmd(d, VDEC_CMD_DATA, d->written, eos);
-	}
-	return ret;
+	return ret ? ret : feed_locked(d, data, size, pts, has_pts, 0);
 }
 
 int spurs_vdec_feed(struct spurs_vdec *d, const void *data, size_t size, uint64_t pts, int has_pts)
 {
 	int ret;
 
-	pthread_mutex_lock(&d->lock);
-	ret = feed_locked(d, data, size, pts, has_pts, 0);
-	pthread_mutex_unlock(&d->lock);
+	pthread_mutex_lock(&d->feed_lock);
+	if (d->codec == SPURS_VDEC_VC1)
+		ret = feed_vc1(d, data, size, pts, has_pts);
+	else
+		ret = feed_locked(d, data, size, pts, has_pts, 0);
+	pthread_mutex_unlock(&d->feed_lock);
 	return ret > 0 ? -EIO : ret;
 }
 
@@ -457,14 +496,17 @@ int spurs_vdec_flush(struct spurs_vdec *d)
 	static const uint8_t seq_end[4] = { 0, 0, 1, 0xb7 };
 	int ret;
 
+	pthread_mutex_lock(&d->feed_lock);
 	pthread_mutex_lock(&d->lock);
-	if (d->error)
-		ret = d->error;
-	else if (d->codec == SPURS_VDEC_MPEG2)
-		ret = feed_locked(d, seq_end, sizeof(seq_end), 0, 0, 1);
-	else
-		ret = send_cmd(d, VDEC_CMD_DATA, d->written, 1);
+	ret = d->error;
+	if (!ret && d->codec == SPURS_VDEC_VC1)
+		ret = vc1_flush(&d->vc1);
 	pthread_mutex_unlock(&d->lock);
+	if (!ret && d->codec == SPURS_VDEC_MPEG2)
+		ret = feed_locked(d, seq_end, sizeof(seq_end), 0, 0, 1);
+	else if (!ret)
+		ret = send_cmd(d, VDEC_CMD_DATA, d->written, 1);
+	pthread_mutex_unlock(&d->feed_lock);
 	return ret > 0 ? -EIO : ret;
 }
 

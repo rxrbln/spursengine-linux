@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Decode an MPEG-2 or H.264 elementary stream on the SpursEngine (or the
+ * Decode an MPEG-2, H.264 or VC-1 AP elementary stream on the SpursEngine (or the
  * simulator, SPURS_SIM=...) and compare every picture with libavcodec.
- *   spurs-vdec-test [-o out.nv12] h264|mpeg2 stream
+ *   spurs-vdec-test [-o out.nv12] h264|mpeg2|vc1 stream
  *
  * Copyright © 2026, René Rebe <rene@exactco.de>
  */
@@ -190,6 +190,26 @@ static void *rx(void *arg)
 	return NULL;
 }
 
+/* libavcodec takes the first sequence header and entry point as extradata, the card in band */
+static int vc1_extradata(AVCodecContext *c, const uint8_t *data, size_t len)
+{
+	size_t i;
+
+	for (i = 0; i + 4 <= len; i++)
+		if (!data[i] && !data[i + 1] && data[i + 2] == 1 && data[i + 3] == 0x0d)
+			break;
+	if (i < 4 || i + 4 > len || data[0] || data[1] || data[2] != 1 || data[3] != 0x0f) {
+		fprintf(stderr, "no VC-1 Advanced Profile sequence header in front\n");
+		return -1;
+	}
+	c->extradata = av_mallocz(i + AV_INPUT_BUFFER_PADDING_SIZE);
+	if (!c->extradata)
+		return -1;
+	memcpy(c->extradata, data, i);
+	c->extradata_size = i;
+	return 0;
+}
+
 /* the first access unit gives the size: the card decoder needs no more */
 static int open_dec(struct spurs *s, struct spurs_vdec_config *cfg, const AVCodecParserContext *parser,
 		    pthread_t *th, struct timespec *t0)
@@ -229,10 +249,11 @@ int main(int argc, char **argv)
 		a = 3;
 	}
 	if (argc != a + 2) {
-		fprintf(stderr, "usage: spurs-vdec-test [-o out.nv12] h264|mpeg2 stream\n");
+		fprintf(stderr, "usage: spurs-vdec-test [-o out.nv12] h264|mpeg2|vc1 stream\n");
 		return 2;
 	}
-	cfg.codec = !strcmp(argv[a], "h264") ? SPURS_VDEC_H264 : SPURS_VDEC_MPEG2;
+	cfg.codec = !strcmp(argv[a], "h264") ? SPURS_VDEC_H264 :
+		    !strcmp(argv[a], "vc1") ? SPURS_VDEC_VC1 : SPURS_VDEC_MPEG2;
 	is_mpeg2 = cfg.codec == SPURS_VDEC_MPEG2;
 	in = fopen(argv[a + 1], "rb");
 	if (!in) {
@@ -248,10 +269,13 @@ int main(int argc, char **argv)
 	fclose(in);
 	memset(data + len, 0, AV_INPUT_BUFFER_PADDING_SIZE);
 
-	codec = avcodec_find_decoder(cfg.codec == SPURS_VDEC_H264 ? AV_CODEC_ID_H264 : AV_CODEC_ID_MPEG2VIDEO);
+	codec = avcodec_find_decoder(cfg.codec == SPURS_VDEC_H264 ? AV_CODEC_ID_H264 :
+				     cfg.codec == SPURS_VDEC_VC1 ? AV_CODEC_ID_VC1 : AV_CODEC_ID_MPEG2VIDEO);
 	parser = av_parser_init(codec->id);
 	c = avcodec_alloc_context3(codec);
 	c->thread_count = 1;
+	if (cfg.codec == SPURS_VDEC_VC1 && vc1_extradata(c, data, len))
+		return 1;
 	if (avcodec_open2(c, codec, NULL) < 0)
 		return 1;
 	pkt = av_packet_alloc();

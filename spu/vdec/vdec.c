@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * SpursEngine decoder control program: drives the hardware MPEG-2 / H.264
+ * SpursEngine decoder control program: drives the hardware MPEG-2 / H.264 / VC-1
  * decoder service for libspurs (protocol in spurs_vdec_proto.h, decoder
  * messages and frame layout in the spursengine docs, codecs.md).
  *
@@ -17,6 +17,7 @@ struct sp3_packet sp3_pkt;
 
 #define SVC_DEC_MPEG2		2
 #define SVC_DEC_H264		3
+#define SVC_DEC_VC1		4
 
 #define DEC_TRANSFER_NOTIFY	3
 #define DEC_RELEASE		5
@@ -32,6 +33,7 @@ struct sp3_packet sp3_pkt;
 #define STREAM_GAP		0x200	/* kept free before the decoder's read position */
 #define MAX_HELD		2	/* decoded pictures the decoder lends at once */
 #define MAX_SLOTS		32
+#define TICKS_MS		16700	/* decrementer, measured */
 #define CHUNK			4096
 #define MAX_TILES		64	/* a 2048 byte wide surface: 64 tiles of 32 bytes */
 
@@ -71,6 +73,8 @@ static struct {
 	/* input */
 	uint32_t host_wr, spu_rd, in_off;
 	int host_eos, eos_sent;
+	/* VC-1: ends of the access units written by the host */
+	uint32_t unit_end[VDEC_MAX_UNITS], unit_r, unit_w;
 	/* the decoder's outstanding write window */
 	int req;
 	uint32_t req_id[2], req_rd, req_wr;
@@ -283,14 +287,18 @@ static void copy_input(uint32_t n)
 static void feed(void)
 {
 	uint32_t avail = st.host_wr - st.spu_rd, free, space, n, w[2];
+	const int vc1 = arg.codec == VDEC_CODEC_VC1;
 	int eos;
 
 	if (!st.req || st.eos_sent)
 		return;
 	free = st.req_rd > st.req_wr ? st.req_rd - st.req_wr : st.req_rd + dec.stream_size - st.req_wr;
 	space = free > STREAM_GAP ? free - STREAM_GAP : 0;
+	/* one access unit per commit: with several, the VC-1 decoder hangs before the end of the stream */
+	if (vc1 && st.unit_r != st.unit_w)
+		avail = st.unit_end[st.unit_r % VDEC_MAX_UNITS] - st.spu_rd;
 	n = avail < space ? avail : space;
-	eos = st.host_eos && n == avail;
+	eos = st.host_eos && n == avail && (!vc1 || !n);
 	if (!n && !eos)
 		return;
 
@@ -318,6 +326,8 @@ static void feed(void)
 	st.req = 0;
 	st.eos_sent = eos;
 	st.spu_rd += n;
+	if (vc1 && n && n == avail)
+		st.unit_r++;
 	if (n)
 		host_event(VDEC_EVT_CONSUMED, st.spu_rd, 0, 16);
 }
@@ -440,12 +450,93 @@ static uint32_t crop(unsigned int off)
 	return v == VDEC_SI_NONE ? 0 : v;
 }
 
+/*
+ * VC-1 output pictures: a 32 column / 2 frame row border, then luma rows,
+ * 4 rows, interleaved chroma rows of the same columns.
+ */
+struct vc1_pos {
+	uint32_t m5, w, h;		/* position word, decoded size */
+};
+
+#define VC1_MARK	0x8df3a1771bc9e054ull
+#define VC1_LATE	40		/* ms, more than measured (17) */
+
+static uint32_t vc1_x0(const struct vc1_pos *p)
+{
+	return 32 + 4 * ((p->m5 >> 19) & 0x1ff);
+}
+
+static uint32_t vc1_row(const struct vc1_pos *p)
+{
+	return 2 * ((p->m5 >> 3) & 0xffff) + 2;
+}
+
+/* the last eight bytes of the last chroma row: written last, after the left half the right one */
+static uint32_t vc1_last_ea(const struct vc1_pos *p)
+{
+	uint32_t x = vc1_x0(p) + ((p->w - 8) & ~7u), y = vc1_row(p) + p->h + 4 + p->h / 2 - 1, t = x >> 5, r = y >> 5;
+	uint32_t in = (2 * ((x >> 3) & 3) + (y & 1)) * 128 + ((y >> 1) & 15) * 8;
+
+	return dec.frame_ea + 1024 * (256 * ((r >> 2) & 1023) + 32 * ((t >> 3) & 7) + 8 * (r & 3) + (t & 7)) +
+	       (r & 1 ? in ^ 0x200 : in);
+}
+
+static uint64_t mark[2] __attribute__((aligned(16)));
+static struct vc1_pos marked[8];
+static unsigned int nmarked;
+
+static struct vc1_pos *vc1_find(uint32_t m5)
+{
+	unsigned int i;
+
+	for (i = 0; i < nmarked; i++)
+		if (marked[i].m5 == m5)
+			return &marked[i];
+	return NULL;
+}
+
+/*
+ * DECODE_COMPLETE comes up to 17 ms before the decoder has written the whole
+ * output picture. Each buffer is marked where it is written last before it goes
+ * back; a buffer without a mark for this size gets the fixed time.
+ */
+static void vc1_wait_written(const struct vc1_pos *p)
+{
+	const struct vc1_pos *m = vc1_find(p->m5);
+	uint32_t ea = vc1_last_ea(p), start = spu_readch(SPU_RdDec);
+
+	if (!m || m->w != p->w || m->h != p->h) {
+		delay(VC1_LATE * TICKS_MS);
+		return;
+	}
+	do {
+		mfc_get((uint8_t *)mark + (ea & 8), ea, 8, TAG_IN, 0, 0);
+		dma_wait(TAG_IN);
+	} while (mark[(ea & 8) >> 3] == VC1_MARK && start - spu_readch(SPU_RdDec) < VC1_LATE * TICKS_MS);
+}
+
+static void vc1_mark(const struct vc1_pos *p)
+{
+	struct vc1_pos *m = vc1_find(p->m5);
+	uint32_t ea = vc1_last_ea(p);
+
+	if (!p->w || !p->h)
+		return;
+	mark[0] = mark[1] = VC1_MARK;
+	mfc_put((uint8_t *)mark + (ea & 8), ea, 8, TAG_IN, 0, 0);
+	dma_wait(TAG_IN);
+	if (!m)
+		m = &marked[nmarked < 8 ? nmarked++ : 7];
+	*m = *p;
+}
+
 /* convert the oldest lent picture into a free slot, give it back to the decoder */
 static int output_picture(void)
 {
 	const uint32_t *m = st.held[st.held_r];
 	uint32_t slot, w, h, pitch, uv, rel[6];
 	struct plane p;
+	struct vc1_pos pos = { 0 };
 
 	for (slot = 0; slot < arg.nslots && st.slot_busy[slot]; slot++)
 		;
@@ -456,7 +547,14 @@ static int output_picture(void)
 	dma_wait(TAG_IN);
 	w = si(VDEC_SI_WIDTH);
 	h = si(VDEC_SI_HEIGHT);
-	if (arg.codec == VDEC_CODEC_H264) {
+	if (arg.codec == VDEC_CODEC_VC1) {
+		pos.m5 = m[5];
+		pos.w = w;
+		pos.h = h;
+		if (w && h)
+			vc1_wait_written(&pos);
+	}
+	if (arg.codec != VDEC_CODEC_MPEG2) {
 		uint32_t cl = crop(VDEC_SI_CROP_LEFT), cr = crop(VDEC_SI_CROP_RIGHT);
 		uint32_t ct = crop(VDEC_SI_CROP_TOP), cb = crop(VDEC_SI_CROP_BOTTOM);
 
@@ -489,16 +587,27 @@ static int output_picture(void)
 			p.ea = ea + uv;
 			convert(&p);
 		} else {
+			uint32_t cx, cbase;
+
 			p.kind = ROWS_MPEG2;
-			p.x0 = (m[5] >> 18) & 0x7fc;
-			p.base = 2 * ((m[5] >> 3) & 0xffff);
+			if (arg.codec == VDEC_CODEC_VC1) {
+				p.x0 = vc1_x0(&pos) + crop(VDEC_SI_CROP_LEFT);
+				p.base = vc1_row(&pos) + crop(VDEC_SI_CROP_TOP);
+				cx = vc1_x0(&pos) + (crop(VDEC_SI_CROP_LEFT) & ~1u);
+				cbase = vc1_row(&pos) + pos.h + 4 + crop(VDEC_SI_CROP_TOP) / 2;
+			} else {
+				p.x0 = (m[5] >> 18) & 0x7fc;
+				p.base = 2 * ((m[5] >> 3) & 0xffff);
+				cx = (m[6] >> 18) & 0x7fc;
+				cbase = 2 * ((m[6] >> 3) & 0xffff);
+			}
 			p.width = w;
 			p.rows = h;
 			p.ea = ea;
 			p.pitch = pitch;
 			convert(&p);
-			p.x0 = (m[6] >> 18) & 0x7fc;
-			p.base = 2 * ((m[6] >> 3) & 0xffff);
+			p.x0 = cx;
+			p.base = cbase;
 			p.width = 2 * ((w + 1) >> 1);
 			p.rows = (h + 1) >> 1;
 			p.ea = ea + uv;
@@ -513,6 +622,8 @@ static int output_picture(void)
 	rel[3] = m[7];
 	rel[4] = m[8];
 	rel[5] = m[10];
+	if (arg.codec == VDEC_CODEC_VC1)
+		vc1_mark(&pos);
 	if (dec_cmd(DEC_RELEASE, rel, 6))
 		fail(VDEC_ERR_QUEUE, 0);
 	st.held_r ^= 1;
@@ -565,7 +676,7 @@ static void decoder_message(uint32_t len)
 
 static void decoder_start(void)
 {
-	const uint32_t w = arg.codec == VDEC_CODEC_H264 ? arg.start_param : 0;
+	const uint32_t w = arg.codec == VDEC_CODEC_H264 ? arg.start_param : 0;	/* VC-1 has no parameter */
 
 	if (dec_cmd(DEC_START, &w, 1))
 		fail(VDEC_ERR_QUEUE, 0);
@@ -575,6 +686,8 @@ static void host_message(void)
 {
 	switch (msg[0]) {
 	case VDEC_CMD_DATA:
+		if (arg.codec == VDEC_CODEC_VC1 && msg[1] != st.host_wr)
+			st.unit_end[st.unit_w++ % VDEC_MAX_UNITS] = msg[1];
 		st.host_wr = msg[1];
 		st.host_eos = msg[2];
 		break;
@@ -610,7 +723,8 @@ static int decoder_init(void)
 	const uint32_t create[5] = { arg.max_w, arg.max_h == 1088 ? 1080 : arg.max_h, 0x200000, 0x2000, 0x100000 };
 	uint32_t r[10], rc, ea, i;
 
-	sp3_pkt.w[0] = arg.codec == VDEC_CODEC_H264 ? SVC_DEC_H264 : SVC_DEC_MPEG2;
+	sp3_pkt.w[0] = arg.codec == VDEC_CODEC_H264 ? SVC_DEC_H264 :
+		       arg.codec == VDEC_CODEC_VC1 ? SVC_DEC_VC1 : SVC_DEC_MPEG2;
 	sp3_pkt.w[1] = sizeof(create);
 	sp3_pkt.w[2] = sp3_pkt.w[3] = 0;
 	memcpy(&sp3_pkt.w[4], create, sizeof(create));
@@ -625,7 +739,7 @@ static int decoder_init(void)
 	dec.cmd_q = r[0];
 	dec.evt_q = r[1];
 	dec.stream_size = r[6];
-	dec.ip = arg.codec == VDEC_CODEC_H264 ? 1 : 0;
+	dec.ip = arg.codec == VDEC_CODEC_MPEG2 ? 0 : 1;
 
 	rc = map(r[2], r[6], 0, &dec.stream_ea);
 	if (!rc && r[3] != 0xffffffff)
@@ -664,7 +778,7 @@ int main(vector unsigned int r3, vector unsigned int r4, vector unsigned int r5)
 	arg.max_h = spu_extract(r5, 2);
 	arg.nslots = spu_extract(r5, 0);
 
-	if ((arg.codec != VDEC_CODEC_H264 && arg.codec != VDEC_CODEC_MPEG2) || !arg.in_size ||
+	if (arg.codec < VDEC_CODEC_MPEG2 || arg.codec > VDEC_CODEC_VC1 || !arg.in_size ||
 	    (arg.in_size | arg.in_ea | arg.out_ea | arg.slot_size) & (VDEC_ALIGN - 1) ||
 	    !arg.nslots || arg.nslots > MAX_SLOTS) {
 		fail(VDEC_ERR_ARGS, 0);

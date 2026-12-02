@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * libspurs hardware video decoding (MPEG-2, H.264) on the SpursEngine.
+ * libspurs hardware video decoding (MPEG-2, H.264, VC-1) on the SpursEngine.
  *
  * Access units go in, each with an optional 33-bit PTS; NV12 pictures come
  * out in display order carrying the PTS of their access unit. The card's
@@ -20,6 +20,7 @@ extern "C" {
 
 #define SPURS_VDEC_MPEG2	1
 #define SPURS_VDEC_H264		2
+#define SPURS_VDEC_VC1		3	/* Advanced Profile */
 
 struct spurs_vdec;
 
@@ -44,13 +45,13 @@ struct spurs_vdec_config {
 };
 
 /*
- * One stream per decoder unit (H.264 / MPEG-2) on the card: -EBUSY when another session has it.
+ * One stream per decoder unit (H.264 or VC-1 / MPEG-2) on the card: -EBUSY when another session has it.
  * Card memory limits the streams too: size the decoder with max_width / max_height.
  */
 int spurs_vdec_open(struct spurs *s, const struct spurs_vdec_config *cfg, struct spurs_vdec **out);
 void spurs_vdec_close(struct spurs_vdec *d);
 
-/* one access unit (MPEG-2 from its first start code, H.264 Annex B NAL units) */
+/* one access unit (MPEG-2 / VC-1 from its first start code, H.264 Annex B NAL units) */
 int spurs_vdec_feed(struct spurs_vdec *d, const void *data, size_t size, uint64_t pts, int has_pts);
 /* end of stream: the decoder outputs everything held, then reports the end */
 int spurs_vdec_flush(struct spurs_vdec *d);

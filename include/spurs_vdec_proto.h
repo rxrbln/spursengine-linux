@@ -17,6 +17,7 @@
 
 #define VDEC_CODEC_MPEG2	1
 #define VDEC_CODEC_H264		2
+#define VDEC_CODEC_VC1		3
 
 /*
  * Thread arguments, words of r3..r5:
@@ -27,10 +28,13 @@
 #define VDEC_ARG_WORDS		12
 
 /* host -> SPU, 16 bytes */
-#define VDEC_CMD_DATA		1	/* [1] bytes written in total (mod 2^32), [2] end of stream */
+/* [1] bytes written in total (mod 2^32), [2] end of stream; VC-1: one command per access unit */
+#define VDEC_CMD_DATA		1
 #define VDEC_CMD_RELEASE	2	/* [1] slot */
 #define VDEC_CMD_QUIT		3
 #define VDEC_CMD_SIZE		16
+/* VC-1: access units written but not consumed, at most one less */
+#define VDEC_MAX_UNITS		256
 
 /* SPU -> host */
 #define VDEC_EVT_READY		1
@@ -66,6 +70,8 @@
 #define VDEC_SI_PROGRESSIVE_SEQ	0xc0
 #define VDEC_SI_PROGRESSIVE	0xc4
 #define VDEC_SI_TFF		0xc8
+#define VDEC_SI_TYPE		0xd0	/* VC-1: 1 I, 2 P, 3 B */
+#define VDEC_SI_TYPE_B		3
 #define VDEC_SI_PTS_HI		0xdc	/* bit 0 PTS bit 32; VDEC_SI_NONE: no PTS */
 #define VDEC_SI_PTS_LO		0xe0
 #define VDEC_SI_NONE		0x7fffffff
