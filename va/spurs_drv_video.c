@@ -106,6 +106,8 @@ static uint32_t units_needed(VAProfile p, VAEntrypoint ep)
 	case VAProfileH264Main:
 	case VAProfileH264High:
 		return ep == VAEntrypointVLD ? 1 : ep == VAEntrypointEncSlice ? 8 : 0;
+	case VAProfileVC1Advanced:	/* not Simple and Main: the decoder takes the Advanced Profile only */
+		return ep == VAEntrypointVLD ? 1 : 0;
 	default:
 		return 0;
 	}
@@ -127,7 +129,7 @@ static VAStatus query_config_profiles(VADriverContextP ctx, VAProfile *list, int
 {
 	static const VAProfile all[] = { VAProfileMPEG2Simple, VAProfileMPEG2Main,
 					 VAProfileH264ConstrainedBaseline, VAProfileH264Main,
-					 VAProfileH264High };
+					 VAProfileH264High, VAProfileVC1Advanced };
 	unsigned int i;
 	int n = 0;
 
@@ -581,6 +583,7 @@ static VAStatus destroy_context(VADriverContextP ctx, VAContextID id)
 	pthread_mutex_lock(&drv->lock);
 	c = heap_get(&drv->contexts, id);
 	if (c) {
+		ctx_drain(c);
 		heap_del(&drv->contexts, id);
 		ctx_detach(c);
 	}
@@ -1097,6 +1100,7 @@ static VAStatus terminate(VADriverContextP ctx)
 
 		if (!c)
 			continue;
+		ctx_drain(c);
 		drv->contexts.obj[i] = NULL;
 		ctx_detach(c);
 		pthread_mutex_unlock(&drv->lock);
@@ -1432,7 +1436,7 @@ __attribute__((visibility("default"))) VAStatus VA_DRIVER_INIT_FUNC(VADriverCont
 	ctx->pDriverData = drv;
 	ctx->version_major = VA_MAJOR_VERSION;
 	ctx->version_minor = VA_MINOR_VERSION;
-	ctx->max_profiles = 5;
+	ctx->max_profiles = 6;
 	ctx->max_entrypoints = 2;
 	ctx->max_attributes = 7;
 	ctx->max_image_formats = 1;

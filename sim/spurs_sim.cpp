@@ -147,7 +147,9 @@ void SW(uint8_t *p, int i, uint32_t v)
 
 struct Service : Obj {
 	Card *card;
-	int ip;					/* 0 MPEG-2, 1 H.264 */
+	uint32_t id;				/* 2 MPEG-2, 3 H.264, 4 VC-1 */
+	int ip;					/* 0 MPEG-2, 1 H.264 and VC-1 */
+	bool too_small = false;			/* VC-1: created for 720 x 576 or less, decodes nothing */
 	uint32_t cq_name, eq_name, stream_name, user_name, frame_name, side_name;
 	std::shared_ptr<Queue> cq, eq;
 	std::shared_ptr<Mem> stream, frame, side;
@@ -199,8 +201,26 @@ void Service::request()
 	send({ 0x30000, ++req_id, uint32_t(ip), 0, 0, 0, wr, wr });
 }
 
+/* libavcodec takes the VC-1 headers in front of the first frame as extradata */
+static bool vc1_open(AVCodecContext *av, const uint8_t *data, size_t n)
+{
+	size_t i = 0;
+
+	while (i + 4 <= n && (data[i] || data[i + 1] || data[i + 2] != 1 || data[i + 3] != 0x0d))
+		i++;
+	if (i + 4 > n || !i)
+		return false;
+	av_freep(&av->extradata);
+	av->extradata = (uint8_t *)av_mallocz(i + AV_INPUT_BUFFER_PADDING_SIZE);
+	memcpy(av->extradata, data, i);
+	av->extradata_size = i;
+	return avcodec_open2(av, nullptr, nullptr) >= 0;
+}
+
 void Service::decode(const uint8_t *data, size_t n, int64_t pts)
 {
+	if (!avcodec_is_open(av) && (!data || !vc1_open(av, data, n)))
+		return;
 	if (data) {
 		av_new_packet(pkt, n);
 		memcpy(pkt->data, data, n);
@@ -210,7 +230,8 @@ void Service::decode(const uint8_t *data, size_t n, int64_t pts)
 		fprintf(stderr, "spurs-sim: decoder rejected an access unit\n");
 	av_packet_unref(pkt);
 	while (avcodec_receive_frame(av, fr) >= 0) {
-		ready.push_back(av_frame_clone(fr));
+		if (!too_small)
+			ready.push_back(av_frame_clone(fr));
 		av_frame_unref(fr);
 	}
 }
@@ -219,7 +240,8 @@ void Service::decode(const uint8_t *data, size_t n, int64_t pts)
 void Service::parse(bool all)
 {
 	auto is_pes = [&](size_t i) {
-		return i + 9 <= pes.size() && !pes[i] && !pes[i + 1] && pes[i + 2] == 1 && pes[i + 3] == 0xe0 &&
+		return i + 9 <= pes.size() && !pes[i] && !pes[i + 1] && pes[i + 2] == 1 &&
+		       pes[i + 3] == (id == 4 ? 0xfd : 0xe0) &&
 		       (pes[i + 6] & 0xc0) == 0x80;
 	};
 	size_t start = 0;
@@ -258,7 +280,8 @@ void Service::notify(const uint8_t *m)
 		parse(true);
 		pes.clear();
 		decode(nullptr, 0, 0);
-		avcodec_flush_buffers(av);
+		if (avcodec_is_open(av))
+			avcodec_flush_buffers(av);
 		eos = true;
 	} else {
 		parse(false);
@@ -290,7 +313,27 @@ void Service::store(AVFrame *f, unsigned int slot)
 	for (int i = 0; i < 0x180 / 4; i++)
 		SW(si.data(), i, 0x7fffffff);
 	auto put = [&](uint32_t x, uint32_t g, uint32_t fl, uint8_t v) { fm[tiled(x, g, fl)] = v; };
-	if (ip == 1) {
+	if (id == 4) {
+		/* the decoded size in macroblocks, luma border 32 columns and 2 rows, chroma 4 rows below */
+		uint32_t ah = (h + 15) & ~15u, r0 = 2 * gbase + 2, rc = r0 + ah + 4, x0 = 32 + 8 * col;
+
+		m5 = 2 * col << 19 | gbase << 3;
+		m6 = slot + 1;
+		for (uint32_t y = 0; y < ah; y++)
+			for (uint32_t x = 0; x < w; x++)
+				put(x0 + x, (r0 + y) >> 1, (r0 + y) & 1,
+				    f->data[0][std::min(y, h - 1) * f->linesize[0] + x]);
+		for (uint32_t y = 0; y < ah / 2; y++)
+			for (uint32_t x = 0; x < (w + 1) / 2; x++) {
+				uint32_t sy = std::min(y, (h + 1) / 2 - 1);
+				put(x0 + 2 * x, (rc + y) >> 1, (rc + y) & 1, f->data[1][sy * f->linesize[1] + x]);
+				put(x0 + 2 * x + 1, (rc + y) >> 1, (rc + y) & 1, f->data[2][sy * f->linesize[2] + x]);
+			}
+		SW(si.data(), 0x50 / 4, ah - h);
+		vw = w;
+		vh = ah;
+		SW(si.data(), 0xd0 / 4, f->pict_type == AV_PICTURE_TYPE_I ? 1 : f->pict_type == AV_PICTURE_TYPE_P ? 2 : 3);
+	} else if (ip == 1) {
 		uint32_t x0 = 32 + 4 * col + ((cl & ~7u) >> 1) + (cl & 7), xc0 = x0 - (cl & 1);
 		uint32_t g0 = gbase + 3 * (ct >> 2) + 2;
 
@@ -329,15 +372,15 @@ void Service::store(AVFrame *f, unsigned int slot)
 	}
 	SW(si.data(), 0x0c / 4, 0);
 	SW(si.data(), 0x14 / 4, 0);
-	SW(si.data(), 0x24 / 4, ip == 1 ? w : vw);
-	SW(si.data(), 0x28 / 4, ip == 1 ? h : vh);
+	SW(si.data(), 0x24 / 4, id == 3 ? w : vw);
+	SW(si.data(), 0x28 / 4, id == 3 ? h : vh);
 	SW(si.data(), 0xc4 / 4, !(f->flags & AV_FRAME_FLAG_INTERLACED));
 	SW(si.data(), 0xc8 / 4, !!(f->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST));
 	/* like the card: 0x7fffffff marks a missing PTS / DTS */
 	SW(si.data(), 0xdc / 4, 0x7fffffff);
 	SW(si.data(), 0xe8 / 4, 0x7fffffff);
 	SW(si.data(), 0xec / 4, 0x7fffffff);
-	if (f->pts != AV_NOPTS_VALUE) {
+	if (f->pts != AV_NOPTS_VALUE && id != 4) {
 		SW(si.data(), 0xdc / 4, uint32_t(f->pts >> 32 & 1));
 		SW(si.data(), 0xe0 / 4, uint32_t(f->pts));
 	}
@@ -427,18 +470,20 @@ uint32_t Card::service_create(uint8_t *p, uint32_t len, uint32_t *rlen)
 	uint32_t id = W(p, 0);
 	const AVCodec *codec;
 
-	if (len < 0x24 || (id != 2 && id != 3))
+	if (len < 0x24 || id < 2 || id > 4)
 		return RC_INVALID_PARAM;
-	codec = avcodec_find_decoder(id == 3 ? AV_CODEC_ID_H264 : AV_CODEC_ID_MPEG2VIDEO);
+	codec = avcodec_find_decoder(id == 3 ? AV_CODEC_ID_H264 : id == 4 ? AV_CODEC_ID_VC1 : AV_CODEC_ID_MPEG2VIDEO);
 	if (!codec)
 		return RC_FAILED;
 	auto s = std::make_shared<Service>();
 	s->card = this;
-	s->ip = id == 3;
+	s->id = id;
+	s->ip = id != 2;
+	s->too_small = id == 4 && W(p, 4) <= 720 && W(p, 5) <= 576;
 	s->av = avcodec_alloc_context3(codec);
 	s->av->apply_cropping = 0;
 	s->av->thread_count = 1;
-	if (avcodec_open2(s->av, codec, nullptr) < 0)
+	if (id != 4 && avcodec_open2(s->av, codec, nullptr) < 0)
 		return RC_FAILED;
 	s->pkt = av_packet_alloc();
 	s->fr = av_frame_alloc();

@@ -481,3 +481,77 @@ void mpeg2_put_quant(struct bytes *out, const uint8_t *intra, const uint8_t *non
 	put_bits(&b, 2, 0);
 	put_bitw(out, &b);
 }
+
+/* encapsulated BDU: stop bit, emulation prevention */
+static void put_bdu(struct bytes *out, uint8_t code, struct bitw *w)
+{
+	static const uint8_t epb = 3;
+	const uint8_t sc[4] = { 0, 0, 1, code };
+	unsigned int zeros = 0;
+	size_t i;
+
+	put_bits(w, 1, 1);
+	align_zero(w);
+	bytes_put(out, sc, sizeof(sc));
+	for (i = 0; !w->b.err && i < w->b.n; i++) {
+		if (zeros >= 2 && w->b.p[i] <= 3) {
+			bytes_put(out, &epb, 1);
+			zeros = 0;
+		}
+		bytes_put(out, &w->b.p[i], 1);
+		zeros = w->b.p[i] ? 0 : zeros + 1;
+	}
+	if (w->b.err)
+		out->err = 1;
+	bytes_free(&w->b);
+}
+
+/*
+ * Advanced Profile sequence and entry point headers. No display extension and
+ * no HRD parameters, which VA-API passes neither and the pictures do not need.
+ */
+void vc1_put_headers(struct bytes *out, const VAPictureParameterBufferVC1 *p, int postprocflag)
+{
+	const unsigned int w = (p->coded_width + 1) / 2 - 1, h = (p->coded_height + 1) / 2 - 1;
+	struct bitw b = { 0 };
+
+	put_bits(&b, 2, 3);		/* Advanced Profile, level 3, 4:2:0 */
+	put_bits(&b, 3, 3);
+	put_bits(&b, 2, 1);
+	put_bits(&b, 3, 7);		/* frame and bit rate for post-processing: informative */
+	put_bits(&b, 5, 31);
+	put_bits(&b, 1, postprocflag);
+	put_bits(&b, 12, w);
+	put_bits(&b, 12, h);
+	put_bits(&b, 1, p->sequence_fields.bits.pulldown);
+	put_bits(&b, 1, p->sequence_fields.bits.interlace);
+	put_bits(&b, 1, p->sequence_fields.bits.tfcntrflag);
+	put_bits(&b, 1, p->sequence_fields.bits.finterpflag);
+	put_bits(&b, 1, 1);		/* reserved */
+	put_bits(&b, 1, p->sequence_fields.bits.psf);
+	put_bits(&b, 2, 0);		/* display extension, HRD */
+	put_bdu(out, 0x0f, &b);
+
+	memset(&b, 0, sizeof(b));
+	put_bits(&b, 1, p->entrypoint_fields.bits.broken_link);
+	put_bits(&b, 1, p->entrypoint_fields.bits.closed_entry);
+	put_bits(&b, 1, p->entrypoint_fields.bits.panscan_flag);
+	put_bits(&b, 1, p->reference_fields.bits.reference_distance_flag);
+	put_bits(&b, 1, p->entrypoint_fields.bits.loopfilter);
+	put_bits(&b, 1, p->fast_uvmc_flag);
+	put_bits(&b, 1, p->mv_fields.bits.extended_mv_flag);
+	put_bits(&b, 2, p->pic_quantizer_fields.bits.dquant);
+	put_bits(&b, 1, p->transform_fields.bits.variable_sized_transform_flag);
+	put_bits(&b, 1, p->sequence_fields.bits.overlap);
+	put_bits(&b, 2, p->pic_quantizer_fields.bits.quantizer);
+	put_bits(&b, 1, 0);		/* the coded size is the sequence's */
+	if (p->mv_fields.bits.extended_mv_flag)
+		put_bits(&b, 1, p->mv_fields.bits.extended_dmv_flag);
+	put_bits(&b, 1, p->range_mapping_fields.bits.luma_flag);
+	if (p->range_mapping_fields.bits.luma_flag)
+		put_bits(&b, 3, p->range_mapping_fields.bits.luma);
+	put_bits(&b, 1, p->range_mapping_fields.bits.chroma_flag);
+	if (p->range_mapping_fields.bits.chroma_flag)
+		put_bits(&b, 3, p->range_mapping_fields.bits.chroma);
+	put_bdu(out, 0x0e, &b);
+}

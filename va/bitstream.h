@@ -48,4 +48,7 @@ void mpeg2_put_picture(struct bytes *out, const VAPictureParameterBufferMPEG2 *p
 		       unsigned int temporal_reference);
 void mpeg2_put_quant(struct bytes *out, const uint8_t *intra, const uint8_t *non_intra);
 
+/* VC-1 Advanced Profile */
+void vc1_put_headers(struct bytes *out, const VAPictureParameterBufferVC1 *p, int postprocflag);
+
 #endif

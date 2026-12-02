@@ -68,6 +68,7 @@ struct ctx {
 	union {
 		VAPictureParameterBufferH264 h264;
 		VAPictureParameterBufferMPEG2 mpeg2;
+		VAPictureParameterBufferVC1 vc1;
 	} pic;
 	VAIQMatrixBufferH264 iq;
 	uint8_t intra[64], non_intra[64];
@@ -91,6 +92,10 @@ struct ctx {
 	unsigned int tr_anchor, tr_prev, tr_last, nb;
 	VASurfaceID last_surface;
 	int last_field, last_bottom, last_skipped, warned;
+	int postprocflag;			/* VC-1 */
+	struct bytes first;			/* VC-1: a first field, the decoder takes both as one unit */
+	uint64_t first_tag;
+	VASurfaceID first_surface;
 	uint64_t last_tag, next_tag;
 
 	/* the access units since the I picture before the last, fed again after a flush */
@@ -287,7 +292,7 @@ VAStatus ctx_create(struct drv *drv, VAProfile profile, int width, int height, s
 		return VA_STATUS_ERROR_ALLOCATION_FAILED;
 	c->drv = drv;
 	c->codec = profile == VAProfileMPEG2Simple || profile == VAProfileMPEG2Main ? SPURS_VDEC_MPEG2 :
-		   SPURS_VDEC_H264;
+		   profile == VAProfileVC1Advanced ? SPURS_VDEC_VC1 : SPURS_VDEC_H264;
 	c->profile_idc = profile == VAProfileH264ConstrainedBaseline ? 66 :
 			 profile == VAProfileH264Main ? 77 : 100;
 	c->target = c->last_surface = VA_INVALID_ID;
@@ -326,6 +331,15 @@ void ctx_set_id(struct ctx *c, VAContextID id)
 	c->id = id;
 }
 
+static void ctx_flush(struct ctx *c, uint64_t progress);
+
+/* before the context goes: its surfaces stay with the client, the pictures submitted are decoded */
+void ctx_drain(struct ctx *c)
+{
+	while (c->npend && !c->error)
+		ctx_flush(c, c->progress);
+}
+
 void ctx_detach(struct ctx *c)
 {
 	while (c->refs)
@@ -345,6 +359,7 @@ void ctx_destroy(struct ctx *c)
 	bytes_free(&c->history);
 	bytes_free(&c->data);
 	bytes_free(&c->au);
+	bytes_free(&c->first);
 	bytes_free(&c->sps);
 	bytes_free(&c->pps);
 	bytes_free(&c->tmp);
@@ -367,6 +382,7 @@ VAStatus ctx_begin(struct ctx *c, VASurfaceID target)
 static VAStatus add_slices(struct ctx *c, const struct buffer *b)
 {
 	const size_t need = c->codec == SPURS_VDEC_H264 ? sizeof(VASliceParameterBufferH264) :
+			    c->codec == SPURS_VDEC_VC1 ? sizeof(VASliceParameterBufferVC1) :
 			    sizeof(VASliceParameterBufferMPEG2);
 	unsigned int i;
 
@@ -397,6 +413,12 @@ static VAStatus add_slices(struct ctx *c, const struct buffer *b)
 			sl->flag = p->slice_data_flag;
 			sl->l0 = p->num_ref_idx_l0_active_minus1;
 			sl->l1 = p->num_ref_idx_l1_active_minus1;
+		} else if (c->codec == SPURS_VDEC_VC1) {
+			const VASliceParameterBufferVC1 *p = e;
+
+			sl->off = p->slice_data_offset;
+			sl->size = p->slice_data_size;
+			sl->flag = p->slice_data_flag;
 		} else {
 			const VASliceParameterBufferMPEG2 *p = e;
 
@@ -421,6 +443,12 @@ static void bind_slices(struct ctx *c, size_t base)
 		}
 }
 
+static size_t pic_size(const struct ctx *c)
+{
+	return c->codec == SPURS_VDEC_H264 ? sizeof(c->pic.h264) :
+	       c->codec == SPURS_VDEC_VC1 ? sizeof(c->pic.vc1) : sizeof(c->pic.mpeg2);
+}
+
 VAStatus ctx_render(struct ctx *c, struct buffer *b)
 {
 	size_t total = (size_t)b->size * b->num;
@@ -429,10 +457,12 @@ VAStatus ctx_render(struct ctx *c, struct buffer *b)
 		return VA_STATUS_ERROR_INVALID_BUFFER;
 	switch (b->type) {
 	case VAPictureParameterBufferType:
-		if (total < (c->codec == SPURS_VDEC_H264 ? sizeof(c->pic.h264) : sizeof(c->pic.mpeg2)))
+		if (total < pic_size(c))
 			return VA_STATUS_ERROR_INVALID_BUFFER;
-		memcpy(&c->pic, b->data, c->codec == SPURS_VDEC_H264 ? sizeof(c->pic.h264) : sizeof(c->pic.mpeg2));
+		memcpy(&c->pic, b->data, pic_size(c));
 		c->have_pic = 1;
+		return VA_STATUS_SUCCESS;
+	case VABitPlaneBufferType:	/* the decoder parses them itself */
 		return VA_STATUS_SUCCESS;
 	case VAIQMatrixBufferType:
 		if (c->codec == SPURS_VDEC_H264) {
@@ -531,8 +561,16 @@ static int slice_starts(const struct slice *sl)
 	return sl->flag == VA_SLICE_DATA_FLAG_ALL || sl->flag == VA_SLICE_DATA_FLAG_BEGIN;
 }
 
+/* of the slice's start code; VC-1: the picture header is in front of the first slice */
+static uint8_t start_code(const struct ctx *c, const struct slice *sl, int second)
+{
+	if (c->codec != SPURS_VDEC_VC1)
+		return (sl->vpos + 1) & 0xff;
+	return sl != c->slices ? 0x0b : second ? 0x0c : 0x0d;
+}
+
 /* the slices, a start code in front where the client left it out */
-static void put_slices(struct ctx *c)
+static void put_slices(struct ctx *c, int second)
 {
 	unsigned int i;
 
@@ -541,7 +579,7 @@ static void put_slices(struct ctx *c)
 		const uint8_t *d = c->data.p + sl->off;
 
 		if (slice_starts(sl) && !start_code_len(d, sl->size)) {
-			uint8_t sc[4] = { 0, 0, 1, (sl->vpos + 1) & 0xff };
+			uint8_t sc[4] = { 0, 0, 1, start_code(c, sl, second) };
 
 			bytes_put(&c->au, sc, c->codec == SPURS_VDEC_H264 ? 3 : 4);
 		}
@@ -676,7 +714,7 @@ static VAStatus build_h264(struct ctx *c, struct picinfo *pi)
 	h264_put_pps(&c->tmp, p, &c->iq, pps_id, c->l0_default, c->l1_default);
 	put_changed(&c->au, &c->pps, &c->tmp, force_pps);
 	c->need_headers = 0;
-	put_slices(c);
+	put_slices(c, pi->second);
 	return c->au.err || c->tmp.err ? VA_STATUS_ERROR_ALLOCATION_FAILED : VA_STATUS_SUCCESS;
 }
 
@@ -742,7 +780,7 @@ static VAStatus build_mpeg2(struct ctx *c, struct picinfo *pi)
 		memcpy(c->dec_intra, c->intra, 64);
 		memcpy(c->dec_non_intra, c->non_intra, 64);
 	}
-	put_slices(c);
+	put_slices(c, pi->second);
 	{
 		/*
 		 * The decoder ends a picture only at the next start code, so a picture synced before the next
@@ -753,6 +791,58 @@ static VAStatus build_mpeg2(struct ctx *c, struct picinfo *pi)
 		bytes_put(&c->au, ud, sizeof(ud));
 	}
 	return c->au.err ? VA_STATUS_ERROR_ALLOCATION_FAILED : VA_STATUS_SUCCESS;
+}
+
+static VAStatus build_vc1(struct ctx *c, struct picinfo *pi)
+{
+	const VAPictureParameterBufferVC1 *p = &c->pic.vc1;
+	const unsigned int type = p->picture_fields.bits.picture_type;
+	int key, b;
+
+	pi->field = p->picture_fields.bits.frame_coding_mode == 2;
+	pi->second = pi->field && !p->picture_fields.bits.is_first_field && c->last_field &&
+		     c->last_surface == c->target;
+	/* frames: I, P, B, BI, skipped; fields: I/I, I/P, P/I, P/P, B/B, B/BI, BI/B, BI/BI */
+	key = pi->field ? type < 2 : !type;
+	b = pi->field ? type > 3 : type == 2 || type == 3;
+	if (pi->second) {
+		pi->skip = c->last_skipped;
+		if (pi->skip)
+			return VA_STATUS_SUCCESS;
+	} else {
+		/* (re)start at an I picture, without the B pictures referring to the one before */
+		if (c->need_key) {
+			if (!key) {
+				pi->skip = 1;
+				return VA_STATUS_SUCCESS;
+			}
+			c->need_key = 0;
+			c->leading = 1;
+		} else if (c->leading) {
+			if (b) {
+				pi->skip = 1;
+				return VA_STATUS_SUCCESS;
+			}
+			c->leading = 0;
+		}
+		if (key)
+			start_history(c, 0);
+		/*
+		 * VA-API passes POSTPROC but not POSTPROCFLAG, which says whether the picture
+		 * headers have it: set from the first picture on with a value.
+		 */
+		if (p->post_processing)
+			c->postprocflag = 1;
+		c->tmp.n = 0;
+		c->tmp.err = 0;
+		vc1_put_headers(&c->tmp, p, c->postprocflag);
+		/* in front of I pictures: repeated elsewhere, the next B picture decodes with errors */
+		put_changed(&c->au, &c->sps, &c->tmp, c->need_headers && key);
+		if (key)
+			c->need_headers = 0;
+	}
+	put_slices(c, pi->second);
+	return c->au.err || c->tmp.err ? VA_STATUS_ERROR_ALLOCATION_FAILED : VA_STATUS_SUCCESS;
 }
 
 /* the access unit of the picture assembled, its tag; drv lock held */
@@ -777,7 +867,8 @@ static VAStatus build(struct ctx *c, struct picinfo *pi, uint64_t *tag)
 	c->au.n = 0;
 	c->au.err = 0;
 	c->sps_len = 0;
-	st = c->codec == SPURS_VDEC_H264 ? build_h264(c, pi) : build_mpeg2(c, pi);
+	st = c->codec == SPURS_VDEC_H264 ? build_h264(c, pi) :
+	     c->codec == SPURS_VDEC_VC1 ? build_vc1(c, pi) : build_mpeg2(c, pi);
 	if (st)
 		return st;
 	if (pi->second) {
@@ -851,6 +942,45 @@ static int replay(struct ctx *c, uint64_t discard)
 	return ret;
 }
 
+/* feed_lock and drv lock held, dropped while feeding: the access unit built, into the history too */
+static int feed_au(struct ctx *c, uint64_t tag)
+{
+	struct drv *drv = c->drv;
+	int ret;
+
+	pthread_mutex_unlock(&drv->lock);
+	ret = spurs_vdec_feed(c->vd, c->au.p, c->au.n, tag, 1);
+	pthread_mutex_lock(&drv->lock);
+	if (!ret)
+		add_history(c, tag);
+	return ret;
+}
+
+/*
+ * VC-1: a first field waits for the second one, which joins it; one that stays
+ * alone is dropped. 1: nothing to feed yet, negative: error.
+ */
+static int join_fields(struct ctx *c, const struct picinfo *pi, uint64_t tag)
+{
+	if (c->codec != SPURS_VDEC_VC1)
+		return 0;
+	if (pi->second && c->first.n) {
+		bytes_put(&c->first, c->au.p, c->au.n);
+		bytes_copy(&c->au, &c->first);
+	} else if (c->first.n) {
+		fprintf(stderr, "spurs_drv_video: VC-1 field without the second one dropped\n");
+		pend_remove(c, c->first_tag);
+		picture_done(c->drv, c->first_surface, c->first_tag, c->id, 1);
+	}
+	c->first.n = 0;
+	if (pi->field && !pi->second) {
+		bytes_copy(&c->first, &c->au);
+		c->first_tag = tag;
+		c->first_surface = c->target;
+	}
+	return c->first.err || c->au.err ? -ENOMEM : c->first.n ? 1 : 0;
+}
+
 VAStatus ctx_end(struct ctx *c)
 {
 	struct drv *drv = c->drv;
@@ -874,14 +1004,11 @@ VAStatus ctx_end(struct ctx *c)
 		if (c->replay && !pi.idr)
 			ret = replay(c, discard);
 		c->replay = 0;
-		if (!ret) {
-			pthread_mutex_unlock(&drv->lock);
-			ret = spurs_vdec_feed(c->vd, c->au.p, c->au.n, tag, 1);
-			pthread_mutex_lock(&drv->lock);
-		}
 		if (!ret)
-			add_history(c, tag);
-		if (ret) {
+			ret = join_fields(c, &pi, tag);
+		if (!ret)
+			ret = feed_au(c, tag);
+		if (ret < 0) {
 			fprintf(stderr, "spurs_drv_video: feeding the decoder failed: %s\n", spurs_strerror(ret));
 			pend_remove(c, tag);
 			picture_done(drv, c->target, tag, c->id, 1);
