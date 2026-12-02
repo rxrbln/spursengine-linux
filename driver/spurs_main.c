@@ -106,7 +106,7 @@ static irqreturn_t spurs_irq(int irq, void *arg)
 	}
 	/* hold the card's further mailbox interrupts until the thread ran */
 	if (!(d->mb_pending & BIT(7)) && spurs_fw_up(d) && !READ_ONCE(d->reset_state))
-		spurs_mbox(d, 7, MBOX_MASK_REQUEST | 0x7f);
+		spurs_mbox(d, 7, MBOX_MASK_REQUEST | BIT(4) | BIT(5) | (d->mb_pending & 0xcf));
 	spin_unlock(&d->mb_lock);
 
 	return IRQ_WAKE_THREAD;

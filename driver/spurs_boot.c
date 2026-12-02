@@ -274,6 +274,11 @@ int spurs_boot(struct spurs_dev *d, u32 flags)
 		goto out;
 	spurs_drain_mailboxes(d);
 	spurs_rings_reset(d);
+	/* presence check before the copy, like Windows (28902) */
+	if (spurs_rd(d, BOOT_WINDOW) == SCP_RESET_VALUE) {
+		ret = -ENODEV;
+		goto out;
+	}
 	ret = spurs_fw_to_window(d, 0, 0, min_t(size_t, d->fw_size, BOOT_COPY_MAX));
 	if (ret)
 		goto out;
