@@ -330,8 +330,8 @@ polled job rings, the backend (`card-av1.cpp`) and the dav1d tool; on the box:
     ./check.sh ./dav1d stream.ivf...    # against dav1d's C code, and the speed
 
 The host decodes the entropy; motion compensation, intra prediction, inverse
-transforms, deblocking, CDEF and loop restoration run on the SPEs (one of
-the four filters). References stay in card memory; every superblock row is one
+transforms, deblocking, CDEF and loop restoration run on the SPEs (two of
+the four filter). References stay in card memory; every superblock row is one
 upload, finished stripes are downloaded while the next rows are decoded. Frames
 the SPEs can not do completely (scaled references, super resolution, intra
 block copy, neither CDEF nor loop restoration) are decoded on the host, the
@@ -345,14 +345,16 @@ per second, MHX-C1 in an FX-6100 box, one x86 thread of dav1d without assembly
 
 | Stream | 4 SPEs | x86 core, C |
 |---|---|---|
-| svt_720p | 18.0 | 40.1 |
-| aom_720p (128x128) | 14.5 | 36.2 |
-| svt_1080p | 9.2 | 18.5 |
-| aom_1080p (128x128) | 9.1 | 19.3 |
+| svt_720p | 21.9 | 40.1 |
+| aom_720p (128x128) | 16.0 | 36.2 |
+| svt_1080p | 12.8 | 18.5 |
+| aom_1080p (128x128) | 10.8 | 19.3 |
 
-svt_720p needs about 34 ms of filters and 6 ms of deblocking on one SPE and
-105 ms of reconstruction over the other three per frame (38 ms of it inverse
-transforms, still in C). The frames do not overlap. A card command takes about
+svt_720p needs about 34 ms of filters, 5 ms of deblocking, 49 ms of inter (45
+of it prediction, 2.6 inverse transforms) and 3 ms of intra reconstruction per
+frame, summed over the SPEs. With one filtering SPE instead of two the 1080p
+streams reach 9.7 and 9.4. svt_720p varied by up to 9 % between runs (19.8 to
+21.9). The frames do not overlap. A card command takes about
 0.2 ms, so the number of commands matters more than their size. Not tested:
 recovery after a card error. The build is 8 bit only (`-Dbitdepths=8`).
 
