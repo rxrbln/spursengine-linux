@@ -386,12 +386,12 @@ static int ring_write(struct spurs_vdec *d, size_t n)
 	return 0;
 }
 
-int spurs_vdec_feed(struct spurs_vdec *d, const void *data, size_t size, uint64_t pts, int has_pts)
+/* lock held: one PES packet into the ring, announced with eos */
+static int feed_locked(struct spurs_vdec *d, const void *data, size_t size, uint64_t pts, int has_pts, int eos)
 {
 	size_t n = PES_HEADER + size, head, need;
 	int ret = 0;
 
-	pthread_mutex_lock(&d->lock);
 	/* keep one block free, so the ring never looks empty when full */
 	while (!d->error && n + VDEC_ALIGN > d->in_size - (d->written - d->consumed)) {
 		if (n + VDEC_ALIGN > d->in_size) {
@@ -424,18 +424,34 @@ int spurs_vdec_feed(struct spurs_vdec *d, const void *data, size_t size, uint64_
 	}
 	if (!ret) {
 		d->written += n;
-		ret = send_cmd(d, VDEC_CMD_DATA, d->written, 0);
+		ret = send_cmd(d, VDEC_CMD_DATA, d->written, eos);
 	}
+	return ret;
+}
+
+int spurs_vdec_feed(struct spurs_vdec *d, const void *data, size_t size, uint64_t pts, int has_pts)
+{
+	int ret;
+
+	pthread_mutex_lock(&d->lock);
+	ret = feed_locked(d, data, size, pts, has_pts, 0);
 	pthread_mutex_unlock(&d->lock);
 	return ret > 0 ? -EIO : ret;
 }
 
 int spurs_vdec_flush(struct spurs_vdec *d)
 {
+	/* the MPEG-2 decoder completes the last picture only on a following start code */
+	static const uint8_t seq_end[4] = { 0, 0, 1, 0xb7 };
 	int ret;
 
 	pthread_mutex_lock(&d->lock);
-	ret = d->error ? d->error : send_cmd(d, VDEC_CMD_DATA, d->written, 1);
+	if (d->error)
+		ret = d->error;
+	else if (d->codec == SPURS_VDEC_MPEG2)
+		ret = feed_locked(d, seq_end, sizeof(seq_end), 0, 0, 1);
+	else
+		ret = send_cmd(d, VDEC_CMD_DATA, d->written, 1);
 	pthread_mutex_unlock(&d->lock);
 	return ret > 0 ? -EIO : ret;
 }

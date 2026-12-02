@@ -172,6 +172,19 @@ static uint32_t wait_message(unsigned int *src, uint32_t *len)
 	static const uint32_t poll_order[2] = { 0, 1 };
 	uint32_t rc, i;
 
+	/* decoder events only while fewer than MAX_HELD pictures are held, like the vendor (0x23968) */
+	if (st.held_n >= MAX_HELD) {
+		sp3_pkt.w[0] = arg.cmd_q;
+		sp3_pkt.w[1] = sp3_pkt.w[2] = 0;
+		sp3_pkt.w[3] = SP3_TIMEOUT_INFINITE;
+		rc = sp3_call(SP3_OP_MQUEUE_WAIT, 0x10);
+		*src = 1;
+		*len = sp3_pkt.w[3];
+		if (!rc && *len <= sizeof(msg))
+			memcpy(msg, &sp3_pkt.w[4], *len);
+		return rc;
+	}
+
 	if (!st.poll) {
 		sp3_pkt.w[0] = 2;
 		sp3_pkt.w[1] = SP3_TIMEOUT_INFINITE;
