@@ -26,7 +26,7 @@ $(LIB): FORCE
 # the SPU programs; make decides what changed in the dav1d tree
 $(O)/spu/rc_spu: FORCE
 	@mkdir -p $(O)/spu
-	$(MAKE) -C $(DAV1D)/src/spe/spu O=$(O)/spu SPU_TOOLS=$(SPU) SPU_SYSROOT=$(SPUSYS) SPU_DEFS=-DSPE_RING_POLL
+	$(MAKE) -C $(DAV1D)/src/spe/spu O=$(O)/spu SPU_TOOLS=$(SPU) SPU_SYSROOT=$(SPUSYS) SPU_DEFS="-DSPE_RING_POLL -DSPE_CF_PACK"
 
 # config.h for the backend, before the linking setup
 $(O)/headers:

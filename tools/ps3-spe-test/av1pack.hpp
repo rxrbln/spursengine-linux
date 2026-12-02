@@ -9,6 +9,7 @@
 #ifndef AV1PACK_HPP
 #define AV1PACK_HPP
 
+#include <algorithm>
 #include "mirror.hpp"
 extern "C" {
 #include "config.h"
@@ -20,6 +21,7 @@ extern "C" {
 struct Pack {
 	std::vector<uint8_t> d;
 	std::vector<std::pair<uint8_t *, size_t>> clear;	/* coefficients the SPEs consume */
+	bool cf_pack = false;					/* for SPU programs with SPE_CF_PACK */
 
 	/* n bytes of el byte elements, padded for the SPEs' whole quadword reads */
 	uint32_t add(const void *p, size_t n, unsigned int el, size_t align = 16)
@@ -30,6 +32,38 @@ struct Pack {
 		swap_copy(&d[off], (const uint8_t *)p, n, el);
 		return off;
 	}
+	/* 1024 coefficients each: a bitmap of the nonzero quadwords, then those (dav1d's cf_stream.h) */
+	uint32_t add_coefs(const void *p, uint32_t &n)
+	{
+		const uint8_t *s = (const uint8_t *)p;
+		const size_t off = (d.size() + 15) & ~(size_t)15;
+
+		d.resize(off);
+		for (size_t g = 0; g < n; g += 2048) {
+			const size_t h = d.size(), len = std::min<size_t>(2048, n - g);
+			uint8_t map[16] = {};
+
+			d.resize(h + 16 + len);
+			size_t at = h + 16;
+
+			for (size_t q = 0; q * 16 < len; q++) {
+				uint64_t v[2];
+
+				memcpy(v, s + g + 16 * q, 16);
+				if (!(v[0] | v[1]))
+					continue;
+				map[q / 8] |= 0x80 >> (q % 8);
+				swap_copy(&d[at], s + g + 16 * q, 16, 2);
+				at += 16;
+			}
+			memcpy(&d[h], map, 16);
+			d.resize(at);
+		}
+		n = d.size() - off;
+		return off;
+	}
+	/* upper bound of add_coefs() */
+	static size_t coefs_bound(size_t n) { return n + 16 * (n / 2048 + 2); }
 };
 
 /* host addresses into dav1d_masks as offsets from the card's copy */
@@ -65,7 +99,14 @@ template <class T> static void pack_coefs(Pack &p, T &c, bool consumed)
 
 	if (n)
 		p.clear.emplace_back((uint8_t *)(uintptr_t)c.cf, n);
-	c.cf = n ? p.add((void *)(uintptr_t)c.cf, n, 2) : 0;
+	if (n && p.cf_pack) {
+		uint32_t len = n;
+
+		c.cf = p.add_coefs((void *)(uintptr_t)c.cf, len);
+		c.cf_len = len;
+	} else {
+		c.cf = n ? p.add((void *)(uintptr_t)c.cf, n, 2) : 0;
+	}
 	c.cbi = m ? p.add((void *)(uintptr_t)c.cbi, m, 2) : 0;
 }
 

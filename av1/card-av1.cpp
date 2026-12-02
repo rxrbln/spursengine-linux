@@ -5,8 +5,8 @@
  * superblock row's jobs go up in one transfer each for reconstruction and
  * filters, the SPEs take them from job rings and wait for each other through
  * progress lines; the host polls the jobs' status words. A command takes about
- * 0.2 ms: a thread hands the rows over, another one downloads each stripe as
- * its filter job completes.
+ * 0.2 ms: a thread hands the rows over (an upload and a ring command each),
+ * another one waits for each stripe's filter job, three more download its planes.
  *
  * Copyright © 2026, René Rebe <rene@exactco.de>
  */
@@ -25,6 +25,7 @@ extern "C" {
 #include "src/lf_mask.h"
 #include "src/spe/pf_spe.h"
 #include "src/spe/spe_card.h"
+#define SPE_RING_POLL
 #include "src/spe/spe_ring.h"
 extern const char card_pf_spu[], card_pf_spu_end[], card_rc_spu[], card_rc_spu_end[];
 }
@@ -63,14 +64,12 @@ struct Picture {
 			buf->write(ptr[p], stride[p] * ((h + !!p) >> !!p), off[p]);
 		valid = true;
 	}
-	/* the luma rows y0 .. y1 - 1 and their chroma; y0 a multiple of 8 */
-	void rows_down(int y0, int y1)
+	/* a plane of the luma rows y0 .. y1 - 1; y0 a multiple of 8 */
+	void rows_down(int p, int y0, int y1)
 	{
-		for (int p = 0; p < 3; p++) {
-			const size_t a = (y0 >> !!p) * stride[p], e = ((y1 + !!p) >> !!p) * stride[p];
+		const size_t a = (y0 >> !!p) * stride[p], e = ((y1 + !!p) >> !!p) * stride[p];
 
-			buf->read(ptr[p] + a, e - a, off[p] + a);
-		}
+		buf->read(ptr[p] + a, e - a, off[p] + a);
 	}
 };
 
@@ -186,9 +185,10 @@ struct Group {
 };
 
 class Av1Card {
-	enum { RING_SZ = sizeof(struct spe_ring), LINE = 128, MAX_SLOTS = 16 };
+	enum { LINE = 128, MAX_SLOTS = 16 };
+	/* the jobs appended, those known to be taken */
 	struct Ring {
-		uint32_t off, write;
+		uint32_t write, read;
 	};
 	Card c;
 	std::unique_ptr<Program> pf, rc;
@@ -197,6 +197,7 @@ class Av1Card {
 	std::vector<std::unique_ptr<Buf>> old_claims;
 	std::unique_ptr<Buf> masks, edge, lpf;
 	Ring ring[2] = {};
+	uint32_t ent[2][SPE_POLL_RING] = {};
 	int n_spe[2];
 	std::vector<std::unique_ptr<Spe>> spes;
 	std::map<uintptr_t, std::unique_ptr<Picture>> pics;
@@ -209,10 +210,10 @@ class Av1Card {
 	std::mutex m;
 	std::condition_variable uploaded;
 	uint64_t n_handed = 0, n_uploaded = 0, frames = 0, bytes_up = 0;
-	double t_pack = 0, t_up = 0, t_wait = 0, t_fwait = 0, t_down = 0;
-	std::unique_ptr<Worker> submitter, finisher;
+	double t_pack = 0, t_up = 0, t_wait = 0, t_fwait = 0, t_down[3] = {};
+	std::unique_ptr<Worker> submitter, finisher, down[3];
 
-	enum { AT_PROGRESS = 2 * RING_SZ, AT_COLS = AT_PROGRESS + 2 * LINE, AT_END = AT_COLS + MAX_SLOTS * LINE };
+	enum { AT_PROGRESS = sizeof(struct spe_poll_rings), AT_COLS = AT_PROGRESS + 2 * LINE, AT_END = AT_COLS + MAX_SLOTS * LINE };
 
 	uint32_t line(uint64_t host) const
 	{
@@ -251,20 +252,35 @@ class Av1Card {
 			else
 				++i;
 	}
-	void push(Ring &r, const std::vector<uint64_t> &jobs)
+	/* the jobs to the rings in one command, both rings' entries being next to each other */
+	void push(const std::vector<uint32_t> (&jobs)[2])
 	{
-		for (size_t i = 0; i < jobs.size();) {
-			const uint32_t k = (r.write + i) % SPE_RING;
-			const size_t n = std::min({ jobs.size() - i, (size_t)SPE_RING - k, (size_t)60 });
-			std::vector<uint32_t> e;
+		uint32_t lo = 2 * SPE_POLL_RING, hi = 0;
 
-			for (size_t j = i; j < i + n; j++)
-				e.push_back(jobs[j] >> 32), e.push_back((uint32_t)jobs[j]);
-			lines->poke(r.off + offsetof(struct spe_ring, ea) + 8 * k, e.data(), e.size());
-			i += n;
-		}
-		r.write += jobs.size();
-		lines->poke(r.off + offsetof(struct spe_ring, write), &r.write, 1);
+		for (int i = 0; i < 2; i++)
+			for (const uint32_t j : jobs[i]) {
+				Ring &r = ring[i];
+
+				/* not over entries still to be taken */
+				for (const double t = now_s(); r.write - r.read >= SPE_POLL_RING; nap_us(100)) {
+					if (hi)
+						flush_entries(lo, hi), lo = 2 * SPE_POLL_RING, hi = 0;
+					r.read = lines->peek(LINE * i);
+					if (now_s() - t > 5)
+						throw std::runtime_error("the job ring stays full");
+				}
+				const uint32_t k = r.write % SPE_POLL_RING, at = i * SPE_POLL_RING + k;
+
+				ent[i][k] = spe_poll_entry(j, r.write++);
+				lo = std::min(lo, at);
+				hi = std::max(hi, at + 1);
+			}
+		if (hi)
+			flush_entries(lo, hi);
+	}
+	void flush_entries(uint32_t lo, uint32_t hi)
+	{
+		lines->poke(offsetof(struct spe_poll_rings, ent) + 4 * lo, &ent[0][0] + lo, hi - lo);
 	}
 
 	template <class T> static size_t bound_cmds(const T *v, int n)
@@ -272,7 +288,7 @@ class Av1Card {
 		size_t s = (sizeof(T) + 32) * n;
 
 		for (int i = 0; i < n; i++)
-			s += v[i].cf_len + v[i].cbi_len;
+			s += Pack::coefs_bound(v[i].cf_len) + v[i].cbi_len;
 		return s;
 	}
 	static size_t bound_rc(const struct ir_job *ir, const struct ip_job *ip)
@@ -442,20 +458,23 @@ public:
 		lines->write(z.data(), z.size());
 		masks.reset(new Buf(c, sizeof(dav1d_masks)));
 		masks->write(&dav1d_masks, sizeof(dav1d_masks));
-		ring[1].off = RING_SZ;
 		for (int i = 0; i < n; i++)
-			spes.emplace_back(new Spe(i < n_pf ? *pf : *rc, lines->ea + ring[i >= n_pf].off));
+			spes.emplace_back(new Spe(i < n_pf ? *pf : *rc, lines->ea + LINE * (i >= n_pf)));
 		submitter.reset(new Worker);
 		finisher.reset(new Worker);
+		for (auto &d : down)
+			d.reset(new Worker);
 	}
 	~Av1Card()
 	{
 		finisher.reset();
+		for (auto &d : down)
+			d.reset();
 		submitter.reset();
 		try {
 			/* a job address of 0 ends a thread */
-			for (int i = 0; i < 2 && !dead; i++)
-				push(ring[i], std::vector<uint64_t>(n_spe[i]));
+			if (!dead)
+				push({ std::vector<uint32_t>(n_spe[0]), std::vector<uint32_t>(n_spe[1]) });
 			for (auto &s : spes)
 				if (!dead)
 					s->wait();
@@ -465,14 +484,15 @@ public:
 		spes.clear();
 		if (frames)
 			fprintf(stderr, "av1 card: per frame packing %.2f ms, waiting %.2f ms; upload %.2f ms (%.0f KB); "
-				"waiting for the filters %.2f ms, download %.2f ms\n", t_pack * 1e3 / frames,
+				"waiting for the filters %.2f ms, download %.2f / %.2f / %.2f ms\n", t_pack * 1e3 / frames,
 				t_wait * 1e3 / frames, t_up * 1e3 / frames, bytes_up / 1024. / frames,
-				t_fwait * 1e3 / frames, t_down * 1e3 / frames);
+				t_fwait * 1e3 / frames, t_down[0] * 1e3 / frames, t_down[1] * 1e3 / frames,
+				t_down[2] * 1e3 / frames);
 	}
 	void frame_start(const struct spe_card_frame &n)
 	{
 		submitter->drain();
-		finisher->drain();
+		downloaded();
 		batch.clear();
 		where.clear();
 		arena.reset();
@@ -514,11 +534,17 @@ public:
 			clear(*claims, 0, claim_sz);
 		});
 	}
+	void downloaded()
+	{
+		finisher->drain();
+		for (auto &d : down)
+			d->drain();
+	}
 	void frame_end()
 	{
 		const double t = now_s();
 
-		finisher->drain();
+		downloaded();
 		cur->valid = true;
 		t_wait += now_s() - t;
 	}
@@ -563,10 +589,11 @@ public:
 		const auto r = arena.room(c, bound);
 		const uint32_t ea = r.first->ea + r.second;
 		const uint64_t seq = ++n_handed;
-		std::vector<uint64_t> jobs[2];
+		std::vector<uint32_t> jobs[2];
 		auto gr = std::make_shared<Group>(), gf = std::make_shared<Group>();
 		Pack p;
 
+		p.cf_pack = true;
 		if (ip)
 			pack_rc(p, ea, ir, ip, kr, kp);
 		for (auto *j : pj)
@@ -628,10 +655,7 @@ public:
 			const double t = now_s();
 
 			r.first->write(d->data(), d->size(), r.second);
-			if (!j1.empty())
-				push(ring[1], j1);
-			if (!j0.empty())
-				push(ring[0], j0);
+			push({ j0, j1 });
 			t_up += now_s() - t;
 			{
 				std::lock_guard<std::mutex> l(m);
@@ -644,12 +668,15 @@ public:
 				const double t = now_s();
 
 				finish(*gf);
-				const double t1 = now_s();
-
+				t_fwait += now_s() - t;
 				if (gf->y1)
-					cur->rows_down(gf->y0, gf->y1);
-				t_fwait += t1 - t;
-				t_down += now_s() - t1;
+					for (int p = 0; p < 3; p++)
+						down[p]->add([this, gf, p] {
+							const double t1 = now_s();
+
+							cur->rows_down(p, gf->y0, gf->y1);
+							t_down[p] += now_s() - t1;
+						});
 			});
 		t_pack += now_s() - t0;
 	}
@@ -661,7 +688,7 @@ public:
 
 		/* the finisher has the filter jobs */
 		if (i == where.end())
-			finisher->drain();
+			downloaded();
 		else
 			finish(*i->second);
 		if (*status == -1)
