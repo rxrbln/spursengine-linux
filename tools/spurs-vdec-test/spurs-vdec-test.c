@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <time.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/md5.h>
@@ -20,13 +21,17 @@
 struct ref {
 	int64_t pts;
 	uint8_t md5[16];
+	uint8_t *nv12;		/* packed visible area, for the MPEG-2 tolerance check */
+	size_t size;
 };
 
 static struct ref *refs;
 static unsigned int nrefs, refs_alloc;
 static struct spurs_vdec *dec;
 static FILE *out;
-static unsigned int hw_pics, hw_ok, hw_bad, hw_lost;
+static unsigned int hw_pics, hw_ok, hw_close, hw_bad, hw_lost;
+static int is_mpeg2, max_diff;
+static double min_psnr = 99;
 
 static void md5_nv12(uint8_t md5[16], const uint8_t *y, size_t yp, const uint8_t *uv, size_t uvp,
 		     unsigned int w, unsigned int h)
@@ -62,6 +67,13 @@ static void ref_frame(const AVFrame *f)
 	r = &refs[nrefs++];
 	r->pts = f->pts;
 	md5_nv12(r->md5, f->data[0], f->linesize[0], uv, 2 * cw, w, h);
+	r->size = (size_t)w * h + 2 * cw * ch;
+	r->nv12 = NULL;
+	if (is_mpeg2 && (r->nv12 = malloc(r->size))) {
+		for (i = 0; i < h; i++)
+			memcpy(r->nv12 + i * w, f->data[0] + i * f->linesize[0], w);
+		memcpy(r->nv12 + (size_t)w * h, uv, 2 * cw * ch);
+	}
 	free(uv);
 }
 
@@ -72,6 +84,24 @@ static void sw_decode(AVCodecContext *c, AVPacket *pkt, AVFrame *f)
 		ref_frame(f);
 		av_frame_unref(f);
 	}
+}
+
+/* MPEG-2 fixes no IDCT: decoders may differ slightly (IEEE 1180 accuracy) */
+static int within_idct_tolerance(const uint8_t *a, const uint8_t *b, size_t n)
+{
+	double mse = 0, psnr;
+	int d, m = 0;
+	size_t k;
+
+	for (k = 0; k < n; k++) {
+		d = abs(a[k] - b[k]);
+		m = d > m ? d : m;
+		mse += d * d;
+	}
+	psnr = 10 * log10(255.0 * 255 * n / mse);
+	max_diff = m > max_diff ? m : max_diff;
+	min_psnr = psnr < min_psnr ? psnr : min_psnr;
+	return psnr >= 50;
 }
 
 static void *rx(void *arg)
@@ -109,6 +139,8 @@ static void *rx(void *arg)
 			;
 		if (i < nrefs && !memcmp(md5, refs[i].md5, 16)) {
 			hw_ok++;
+		} else if (i < nrefs && refs[i].nv12 && refs[i].size == need && within_idct_tolerance(buf, refs[i].nv12, need)) {
+			hw_close++;
 		} else {
 			hw_bad++;
 			fprintf(stderr, "picture pts %llu %ux%u: %s\n", (unsigned long long)p.pts, p.width,
@@ -146,6 +178,7 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	cfg.codec = !strcmp(argv[a], "h264") ? SPURS_VDEC_H264 : SPURS_VDEC_MPEG2;
+	is_mpeg2 = cfg.codec == SPURS_VDEC_MPEG2;
 	in = fopen(argv[a + 1], "rb");
 	if (!in) {
 		perror(argv[a + 1]);
@@ -221,6 +254,9 @@ int main(int argc, char **argv)
 	printf("%d access units, %u reference pictures, %u card pictures: %u identical, %u different, %u lost, "
 	       "%.2f s\n", n, nrefs, hw_pics, hw_ok, hw_bad, hw_lost,
 	       (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9);
+	if (hw_close)
+		printf("%u within MPEG-2 IDCT tolerance: max difference %d, min PSNR %.1f dB\n", hw_close, max_diff,
+		       min_psnr);
 	spurs_vdec_close(dec);
 	spurs_close(s);
 	if (out)
@@ -230,6 +266,8 @@ int main(int argc, char **argv)
 	av_packet_free(&pkt);
 	av_frame_free(&f);
 	free(data);
+	for (unsigned int k = 0; k < nrefs; k++)
+		free(refs[k].nv12);
 	free(refs);
-	return hw_ok == nrefs && !hw_bad && hw_pics == nrefs ? 0 : 1;
+	return hw_ok + hw_close == nrefs && !hw_bad && hw_pics == nrefs ? 0 : 1;
 }

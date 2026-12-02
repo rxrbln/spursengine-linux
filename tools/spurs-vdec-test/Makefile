@@ -8,7 +8,7 @@ AV	:= $(shell pkg-config --cflags --libs libavcodec libavutil)
 
 spurs-vdec-test: spurs-vdec-test.c $(LIB)/libspurs.a
 	$(CC) $(CFLAGS) -Wall -Wextra -I$(LIB)/include -I../../include/uapi -o $@ spurs-vdec-test.c \
-		$(LIB)/libspurs.a $(AV) -ldl -pthread
+		$(LIB)/libspurs.a $(AV) -lm -ldl -pthread
 
 $(LIB)/libspurs.a: FORCE
 	$(MAKE) -C $(LIB) CC="$(CC)" libspurs.a
