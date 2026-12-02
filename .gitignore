@@ -16,3 +16,4 @@ Module.symvers
 /tmp/
 /tools/spurs-vdec-test/spurs-vdec-test
 /va/test/va-image-test
+/objs/

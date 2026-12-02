@@ -189,6 +189,7 @@ void spurs_boot_request(struct spurs_dev *d, u32 v)
 	u32 desc = round_up(d->fw_chunks * BOOT_DESC_SIZE, 128);
 
 	d->boot_status[0] = v;
+	dev_dbg(&d->pdev->dev, "boot request %08x, mailbox 5 %08x\n", v, d->boot_status[1]);
 	switch (v >> 24) {
 	case 0x00:	/* init reply written */
 		if (spurs_init_reply(d)) {
@@ -208,6 +209,7 @@ void spurs_boot_request(struct spurs_dev *d, u32 v)
 		spurs_init_block(d);
 		return;
 	case 0x03:	/* boot descriptor list */
+		dev_dbg(&d->pdev->dev, "boot descriptors at %pad, %u bytes\n", &d->boot_desc.bus, desc);
 		spurs_mbox(d, 1, upper_32_bits(d->boot_desc.bus));
 		spurs_mbox(d, 2, lower_32_bits(d->boot_desc.bus) | (spurs_xdr_test & 0x7f));
 		spurs_mbox(d, 3, desc);
