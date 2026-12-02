@@ -75,24 +75,29 @@ $(O)/ffmpeg/ffmpeg: $(O)/ffmpeg/config.h $(O)/ffmpeg-card.o $(LIB)
 	rm -f $@ $@_g
 	$(MAKE) -C $(O)/ffmpeg CONFIG_H264_SPE_HOST=yes ffmpeg
 
-$(O)/dav1d/build.ninja: | $(O)/dav1d-card.o $(LIB)
+$(O)/dav1d/build.ninja: | $(O)/libdav1d-card.a $(LIB)
 	meson setup $(O)/dav1d $(DAV1D) -Dspe=host -Denable_asm=false -Dbitdepths=8 -Denable_tests=false \
 		-Ddefault_library=static --buildtype=release \
-		-Dc_link_args="-static -Wl,--wrap=dav1d_spu_pf_host_job $(O)/dav1d-card.o $(LIBS)"
+		-Dc_link_args="-static $(addprefix -Wl$(comma)--wrap=dav1d_spu_,pf_host_job ir_host_job ip_host_job) $(O)/libdav1d-card.a $(LIBS)"
 
-$(O)/dav1d-card.o: dav1d-card.cpp mirror.hpp ps3spe.hpp | $(O)/dav1d-headers
+$(O)/dav1d-card.o: dav1d-card.cpp av1pack.hpp mirror.hpp ps3spe.hpp | $(O)/dav1d-headers
 	$(CXX) $(CXXALL) -DBITDEPTH=8 -I$(O)/dav1d-headers -I$(DAV1D) -I$(DAV1D)/include -I$(DAV1D)/include/dav1d -c -o $@ $<
+
+# an archive: meson's own link tests do not have dav1d's symbols
+$(O)/libdav1d-card.a: $(O)/dav1d-card.o
+	rm -f $@
+	$(AR) rcs $@ $<
 
 # meson links against the backend while it configures: config.h from a setup without it
 $(O)/dav1d-headers:
 	meson setup $@ $(DAV1D) -Dspe=host -Denable_asm=false -Dbitdepths=8 -Denable_tests=false
 
-$(O)/dav1d/tools/dav1d: $(O)/dav1d-card.o $(LIB) | $(O)/dav1d/build.ninja
+$(O)/dav1d/tools/dav1d: $(O)/libdav1d-card.a $(LIB) | $(O)/dav1d/build.ninja
 	rm -f $@
 	ninja -C $(O)/dav1d
 
 clean:
-	rm -f $(TOOLS) $(O)/*.o $(O)/*.elf $(O)/elf-trim $(O)/card/h264_spu $(O)/card/h264_spu_lf $(O)/card/mpeg2_spu
+	rm -f $(TOOLS) $(O)/*.o $(O)/*.a $(O)/*.elf $(O)/elf-trim $(O)/card/h264_spu $(O)/card/h264_spu_lf $(O)/card/mpeg2_spu
 	rm -rf $(O)/ffmpeg $(O)/dav1d $(O)/dav1d-headers
 
 .PHONY: all decoders clean FORCE

@@ -112,6 +112,15 @@ struct Buf {
 		memcpy(q + 7, w, 4 * n);
 		check(raw_cmd(c, 0x91, q, 7 + n, q, 2), "memory write");
 	}
+	/* a word as the SPEs' atomic caches have it */
+	uint32_t peek(uint32_t off)
+	{
+		const uint32_t q[7] = { name, off, 0x101, 0, 0, 0, 4 };
+		uint32_t r[3] = {};
+
+		check(raw_cmd(c, 0x91, q, 7, r, 3), "memory read");
+		return r[2];
+	}
 };
 
 struct Program {
