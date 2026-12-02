@@ -33,7 +33,7 @@ static unsigned int npics, pics_alloc;
 static AVCodecContext *dec;
 static AVFrame *frame;
 static FILE *out;
-static int verbose;
+static int verbose, nodecode;
 static unsigned int npackets, ndecoded, nmatched, ntypes[3];
 static uint64_t total_bytes;
 static double sum_psnr[3], min_psnr = 1e9;
@@ -136,7 +136,7 @@ static void *rx(void *arg)
 		}
 		if (out && p.size)
 			fwrite(p.data, 1, p.size, out);
-		if (p.size) {
+		if (p.size && !nodecode) {
 			if (av_new_packet(pkt, p.size) == 0) {
 				memcpy(pkt->data, p.data, p.size);
 				pkt->pts = p.pts;
@@ -199,6 +199,7 @@ static void usage(void)
 		"  -I            interlaced (-I -I bottom field first)\n"
 		"  -N            NV12 input to the card (converted here)\n"
 		"  -P DB         fail when the average luma PSNR is below DB\n"
+		"  -D            throughput: no decoding, eight input pictures reused\n"
 		"  -v            per-picture output\n");
 	exit(2);
 }
@@ -212,7 +213,7 @@ int main(int argc, char **argv)
 	struct timespec t0, t1;
 	uint32_t reply[17];
 	pthread_t th;
-	uint8_t *buf, *nv;
+	uint8_t *buf, *nv, *ring[8] = { 0 };
 	FILE *in = NULL;
 	int opt, ret, nv12 = 0, ok;
 
@@ -222,7 +223,7 @@ int main(int argc, char **argv)
 	cfg.fps_den = 1;
 	cfg.gop = 15;
 	cfg.bframes = 2;
-	while ((opt = getopt(argc, argv, "s:r:n:i:o:b:m:g:B:p:l:c8INP:v")) != -1) {
+	while ((opt = getopt(argc, argv, "s:r:n:i:o:b:m:g:B:p:l:c8INP:vD")) != -1) {
 		switch (opt) {
 		case 's':
 			if (sscanf(optarg, "%ux%u", &cfg.width, &cfg.height) != 2)
@@ -249,6 +250,7 @@ int main(int argc, char **argv)
 		case 'N': nv12 = 1; break;
 		case 'P': min_avg = atof(optarg); break;
 		case 'v': verbose = 1; break;
+		case 'D': nodecode = 1; break;
 		default: usage();
 		}
 	}
@@ -299,6 +301,11 @@ int main(int argc, char **argv)
 	for (n = 0; n < 17; n++)
 		printf(" %x", reply[n]);
 	printf("\n");
+	for (n = 0; nodecode && n < 8; n++) {
+		ring[n] = malloc(w * h * 3 / 2);
+		if (!in)
+			synth(ring[n], w, h, n);
+	}
 	pthread_create(&th, NULL, rx, NULL);
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 
@@ -306,13 +313,14 @@ int main(int argc, char **argv)
 	for (n = 0; n < frames; n++) {
 		struct spurs_venc_frame f;
 
-		buf = malloc(w * h * 3 / 2);
+		buf = nodecode ? ring[n % 8] : malloc(w * h * 3 / 2);
 		if (in) {
 			if (fread(buf, 1, w * h * 3 / 2, in) != w * h * 3 / 2) {
-				free(buf);
+				if (!nodecode)
+					free(buf);
 				break;
 			}
-		} else {
+		} else if (!nodecode) {
 			synth(buf, w, h, n);
 		}
 		memset(&f, 0, sizeof(f));
@@ -333,14 +341,16 @@ int main(int argc, char **argv)
 			f.pitch[1] = f.pitch[2] = w / 2;
 		}
 		f.pts = n;
-		pthread_mutex_lock(&lock);
-		if (npics == pics_alloc) {
-			pics_alloc = pics_alloc ? 2 * pics_alloc : 16;
-			pics = realloc(pics, pics_alloc * sizeof(*pics));
+		if (!nodecode) {
+			pthread_mutex_lock(&lock);
+			if (npics == pics_alloc) {
+				pics_alloc = pics_alloc ? 2 * pics_alloc : 16;
+				pics = realloc(pics, pics_alloc * sizeof(*pics));
+			}
+			pics[npics].pts = n;
+			pics[npics++].buf = buf;
+			pthread_mutex_unlock(&lock);
 		}
-		pics[npics].pts = n;
-		pics[npics++].buf = buf;
-		pthread_mutex_unlock(&lock);
 		ret = spurs_venc_encode(enc, &f);
 		if (ret) {
 			fprintf(stderr, "encode: %s\n", spurs_strerror(ret));
@@ -369,7 +379,10 @@ int main(int argc, char **argv)
 			printf(" (last %llx)", (unsigned long long)st);
 		printf("\n");
 	}
-	ok = frames && nmatched == frames && (!min_avg || sum_psnr[0] / nmatched >= min_avg);
+	ok = frames && (nodecode ? npackets == frames :
+			nmatched == frames && (!min_avg || sum_psnr[0] / nmatched >= min_avg));
+	for (n = 0; n < 8; n++)
+		free(ring[n]);
 	spurs_venc_close(enc);
 	spurs_close(s);
 	if (out)
