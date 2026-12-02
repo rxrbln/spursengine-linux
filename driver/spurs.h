@@ -150,6 +150,7 @@ struct spurs_req {
 struct spurs_dev {
 	struct kref ref;		/* device, open files */
 	bool dead;			/* removed; files may still be open */
+	bool powered_down;		/* runtime suspended: no MMIO */
 	struct pci_dev *pdev;
 	void __iomem *mmio;
 	resource_size_t bar_size;

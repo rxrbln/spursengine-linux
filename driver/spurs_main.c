@@ -11,6 +11,7 @@
 #include <linux/fs.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/pm_runtime.h>
 #include <linux/seq_file.h>
 #include <linux/uaccess.h>
 #include "spurs.h"
@@ -41,6 +42,9 @@ unsigned int spurs_pci_inorder;
 module_param_named(pci_inorder, spurs_pci_inorder, uint, 0644);
 unsigned int spurs_gpio_d3hot = 1;
 module_param_named(gpio_d3hot, spurs_gpio_d3hot, uint, 0644);
+static unsigned int spurs_d3_delay = 120000;
+module_param_named(d3_delay, spurs_d3_delay, uint, 0444);
+MODULE_PARM_DESC(d3_delay, "ms without open sessions before the card is powered down (D3hot), 0 = never");
 unsigned int spurs_xdr_test;
 module_param_named(xdr_test, spurs_xdr_test, uint, 0644);
 unsigned int spurs_sp3_info;
@@ -86,9 +90,13 @@ void spurs_drain_mailboxes(struct spurs_dev *d)
 static irqreturn_t spurs_irq(int irq, void *arg)
 {
 	struct spurs_dev *d = arg;
-	u32 st = spurs_rd(d, REG_SCP_HOSTAT);
 	unsigned int n;
+	u32 st;
 
+	/* the line is shared: a powered down card raises nothing */
+	if (READ_ONCE(d->powered_down))
+		return IRQ_NONE;
+	st = spurs_rd(d, REG_SCP_HOSTAT);
 	if (st == SCP_RESET_VALUE || !(st & 0xff))
 		return IRQ_NONE;
 
@@ -227,6 +235,7 @@ static int spurs_open(struct inode *inode, struct file *f)
 {
 	struct spurs_dev *d = container_of(f->private_data, struct spurs_dev, misc);
 	struct spurs_session *s;
+	int ret;
 
 	mutex_lock(&d->lock);
 	if (d->dead) {
@@ -235,8 +244,15 @@ static int spurs_open(struct inode *inode, struct file *f)
 	}
 	kref_get(&d->ref);
 	mutex_unlock(&d->lock);
+	/* an open session keeps the card powered */
+	ret = pm_runtime_resume_and_get(&d->pdev->dev);
+	if (ret) {
+		spurs_dev_put(d);
+		return ret;
+	}
 	s = spurs_session_open(d);
 	if (IS_ERR(s)) {
+		pm_runtime_put_autosuspend(&d->pdev->dev);
 		spurs_dev_put(d);
 		return PTR_ERR(s);
 	}
@@ -250,6 +266,8 @@ static int spurs_release(struct inode *inode, struct file *f)
 	struct spurs_dev *d = s->dev;
 
 	spurs_session_close(s);
+	pm_runtime_mark_last_busy(&d->pdev->dev);
+	pm_runtime_put_autosuspend(&d->pdev->dev);
 	spurs_dev_put(d);
 	return 0;
 }
@@ -284,10 +302,11 @@ static long spurs_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	case SPURS_IOC_BOOT: {
 		struct spurs_boot b;
 
-		if (!capable(CAP_SYS_ADMIN))
-			return -EPERM;
 		if (copy_from_user(&b, up, sizeof(b)))
 			return -EFAULT;
+		/* booting a halted card disturbs nobody, a forced reboot ends every session */
+		if ((b.flags & SPURS_BOOT_FORCE) && !capable(CAP_SYS_ADMIN))
+			return -EPERM;
 		ret = spurs_boot(d, b.flags);
 		b.status[0] = d->boot_status[0];
 		b.status[1] = d->boot_status[1];
@@ -366,6 +385,10 @@ static int spurs_debugfs_show(struct seq_file *m, void *v)
 	struct spurs_dev *d = m->private;
 	struct spurs_info i;
 
+	if (READ_ONCE(d->powered_down)) {
+		seq_puts(m, "powered down (D3hot, no open sessions)\n");
+		return 0;
+	}
 	spurs_get_info(d, &i);
 	seq_printf(m, "SY_SCPRST       %08x\nSY_REVISION     %08x\nSCP_HOSTAT      %08x\n",
 		   spurs_rd(d, REG_SY_SCPRST), i.sy_revision, spurs_rd(d, REG_SCP_HOSTAT));
@@ -480,6 +503,13 @@ static int spurs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		 d->name, r, (r >> 16) & 0xf, (r >> 20) & 0xf, (r >> 24) & 3 ? "SCP?" : "MeP",
 		 (r >> 26) & 3 ? "memory?" : "XDR", r >> 28, &pdev->resource[0],
 		 pdev->msi_enabled ? "MSI" : "INTx");
+
+	/* power down after d3_delay without sessions, like the Windows driver's S0 idle */
+	pm_runtime_set_autosuspend_delay(dev, spurs_d3_delay);
+	pm_runtime_use_autosuspend(dev);
+	pm_runtime_put_noidle(dev);
+	if (spurs_d3_delay)
+		pm_runtime_allow(dev);
 	return 0;
 
 err_id:
@@ -515,6 +545,8 @@ static void spurs_remove(struct pci_dev *pdev)
 	struct spurs_dev *d = pci_get_drvdata(pdev);
 	struct spurs_session *s;
 
+	pm_runtime_get_sync(&pdev->dev);
+	pm_runtime_dont_use_autosuspend(&pdev->dev);
 	debugfs_remove(d->debugfs);
 	misc_deregister(&d->misc);
 	spurs_shutdown_fw(d);
@@ -564,7 +596,29 @@ static int spurs_resume(struct device *dev)
 	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(spurs_pm, spurs_suspend, spurs_resume);
+/* idle: stop the firmware like a suspend, the PCI core puts the card into D3hot */
+static int spurs_runtime_suspend(struct device *dev)
+{
+	struct spurs_dev *d = dev_get_drvdata(dev);
+	int ret = spurs_suspend(dev);
+
+	WRITE_ONCE(d->powered_down, true);
+	return ret;
+}
+
+static int spurs_runtime_resume(struct device *dev)
+{
+	struct spurs_dev *d = dev_get_drvdata(dev);
+
+	WRITE_ONCE(d->powered_down, false);
+	/* the firmware is booted again on demand (libspurs does it when it connects) */
+	return spurs_resume(dev);
+}
+
+static const struct dev_pm_ops spurs_pm = {
+	SYSTEM_SLEEP_PM_OPS(spurs_suspend, spurs_resume)
+	RUNTIME_PM_OPS(spurs_runtime_suspend, spurs_runtime_resume, NULL)
+};
 
 static const struct pci_device_id spurs_ids_table[] = {
 	{ PCI_DEVICE(0x102f, 0x01ba) },		/* Toshiba SpursEngine SE1000 */
@@ -577,7 +631,7 @@ static struct pci_driver spurs_driver = {
 	.id_table = spurs_ids_table,
 	.probe = spurs_probe,
 	.remove = spurs_remove,
-	.driver.pm = pm_sleep_ptr(&spurs_pm),
+	.driver.pm = pm_ptr(&spurs_pm),
 };
 
 static int __init spurs_init(void)

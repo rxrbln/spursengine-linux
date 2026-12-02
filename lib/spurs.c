@@ -215,10 +215,14 @@ int spurs_version(struct spurs *s, uint32_t version[6])
 
 int spurs_connect_once(struct spurs *s)
 {
+	struct spurs_state st;
 	int ret = 0;
 
 	pthread_mutex_lock(&s->lock);
-	if (!s->connected)
+	/* like Toshiba's library: boot a halted card (after loading, resume or idle power-down) */
+	if (!s->connected && !spurs_state(s, &st) && st.fw_state != SPURS_FW_RUNNING)
+		ret = spurs_boot(s, 0, NULL);
+	if (!s->connected && !ret)
 		ret = spurs_connect(s, NULL);
 	if (!ret)
 		s->connected = 1;
