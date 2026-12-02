@@ -15,6 +15,7 @@ Module.symvers
 /tools/spurs-bringup/test/hello_emu
 /tmp/
 /tools/spurs-vdec-test/spurs-vdec-test
+/tools/spurs-venc-test/spurs-venc-test
 /va/test/va-image-test
 /objs/
 /tools/winboot-trace/winboot-trace
