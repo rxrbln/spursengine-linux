@@ -344,24 +344,26 @@ x86 thread of dav1d without assembly (298 frames, null muxer):
 
 | Stream | 4 SPEs | x86 core, C |
 |---|---|---|
-| svt_720p | 40.5 | 40.1 |
-| aom_720p (128x128) | 35.5 | 36.2 |
-| svt_1080p | 26.6 | 18.5 |
-| aom_1080p (128x128) | 22.6 | 19.3 |
+| svt_720p | 56.1 | 40.1 |
+| aom_720p (128x128) | 38.0 | 36.2 |
+| svt_1080p | 32.5 | 18.5 |
+| aom_1080p (128x128) | 25.4 | 19.3 |
 
-Three frames are in flight (`--framedelay`, 1: 40.1, 26.0, 23.8 and 19.0 fps):
+Three frames are in flight (`--framedelay`, 1: 48.0, 27.5, 27.4 and 21.0 fps):
 the host is in the next frame's entropy while the SPEs finish the ones before.
 With damaged streams this reports and decodes errors like dav1d's frame
 threads, not like its single threaded mode. svt_720p needs about 17 ms of
-CDEF and restoration, 6 ms of deblocking, 15 ms of inter and 4 ms of intra
-reconstruction per frame, summed over the SPEs, which are 40 to 80 % busy:
-the transfers and card commands are the limit now.
+CDEF and restoration, 4 ms of deblocking, 15 ms of inter and 4 ms of intra
+reconstruction per frame, summed over the SPEs, which are 55 to 85 % busy;
+aom_1080p is limited by its deblocking (38 ms per frame, the rows chained).
 
-The coefficients go up as bitmaps and nonzero quadwords (svt_720p 546 instead
-of 1232 KB per frame). A row costs at most an upload and one ring command,
+The coefficients go up as bitmaps and nonzero quadwords, the deblocking's
+levels and masks packed against the row above (svt_720p 224 instead of
+1232 KB per frame). A row costs at most an upload and one ring command,
 queued rows go together, one thread polls the results. The planes are
-downloaded by a thread each, rows that join in one transfer. A card command
-takes about 0.2 ms, commands of several threads overlap.
+downloaded by a thread each, in bands of at least 256 KB of luma rows. The
+card serves about 4000 transfer commands a second one after another, up to
+about 250 MB/s; host buffers are 128 byte aligned (no bounce copies).
 
 The build is 8 bit only (`-Dbitdepths=8`). Not tested: recovery after a card
 error. Frames forced to the host between the others were last tested before
