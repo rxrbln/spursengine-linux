@@ -19,7 +19,7 @@ extern "C" {
 }
 
 struct Pack {
-	std::vector<uint8_t> d;
+	Bytes d;
 	std::vector<std::pair<uint8_t *, size_t>> clear;	/* coefficients the SPEs consume */
 	bool cf_pack = false;					/* for SPU programs with SPE_CF_PACK */
 

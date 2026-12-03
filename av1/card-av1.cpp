@@ -4,9 +4,11 @@
  * src/spe/spe_card.h. The pictures stay in card memory as references, a
  * superblock row's jobs go up in one transfer each for reconstruction and
  * filters, the SPEs take them from job rings and wait for each other through
- * progress lines. A command takes about 0.2 ms, so there are few: a thread hands
- * the rows over (an upload and a ring command for all that are ready), another
- * one polls the rows' results, three more download the filtered rows' planes.
+ * progress lines. The card serves about 4000 commands a second, so there are
+ * few: a thread hands the rows over (an upload and a ring command for all that
+ * are ready), another one polls the rows' results, three more download the
+ * filtered rows' planes in bands. The deblocking's levels and masks go up
+ * packed (pf_spe.h), host buffers are 128 byte aligned (no bounce copies).
  * Several frames may be in flight, each in its context with memory of its own.
  *
  * Copyright © 2026, René Rebe <rene@exactco.de>
@@ -172,6 +174,7 @@ public:
 struct Frame {
 	std::unique_ptr<Buf> claims, edge, lpf;
 	Arena arena;				/* the uploads */
+	Arena scratch;				/* not uploaded: the SPEs' expanded deblocking data */
 	struct spe_card_frame f = {};
 	struct ir_frame frame;
 	Picture *pic = nullptr;
@@ -201,12 +204,13 @@ struct Group {
 struct Upload {
 	Buf *buf;
 	uint32_t at;
-	std::vector<uint8_t> d;
+	Bytes d;
 	std::vector<uint32_t> jobs[2];
 };
 
 class Av1Card {
-	enum { LINE = 128, POLL_US = 500 };
+	/* downloads of at least 256 KB of luma rows: larger ones delay the uploads */
+	enum { LINE = 128, POLL_US = 500, DOWN_MIN = 256 * 1024 };
 	/* the jobs appended, those known to be taken */
 	struct Ring {
 		uint32_t write, read;
@@ -331,8 +335,8 @@ class Av1Card {
 	static size_t bound_pf(const struct pf_spe_job *j)
 	{
 		if (j->type == PF_JOB_DEBLOCK)
-			return 4096 + sizeof(*j) + sizeof(Av1FilterLUT) + sizeof(Av1Filter) * j->lf_sb128w +
-			       (size_t)(34 + 18) * 2 * j->lf_b4_stride;
+			return 4096 + sizeof(*j) + sizeof(Av1FilterLUT) + (16 * PF_LF_MASK_QW + 16) * j->lf_sb128w +
+			       (size_t)(34 + 18) * (2 * j->lf_b4_stride + 16 * (j->lf_b4_stride / (8 * PF_LF_CHUNK) + 1));
 		return 4096 + sizeof(*j) + sizeof(struct pf_cdef_blk) * j->sb64w * map_rows(j) +
 		       sizeof(struct pf_lr_unit) * (j->lr_n[0] + j->lr_n[1] + j->lr_n[2]);
 	}
@@ -370,18 +374,82 @@ class Av1Card {
 		sw32(&k.n, k.pad);
 		sw(k.status);
 	}
+	/* rows of wq used quadwords stride bytes apart, packed as pf_spe.h has it */
+	static void pack_rows(Pack &p, const uint8_t *s, size_t rows, int wq, size_t stride, bool above)
+	{
+		for (int c0 = 0; c0 < wq; c0 += PF_LF_CHUNK) {
+			const int cw = std::min(PF_LF_CHUNK, wq - c0);
+
+			for (size_t y = 0; y < rows; y++) {
+				const uint8_t *const q = s + y * stride + 16 * c0;
+				const size_t h = p.d.size();
+				uint8_t map[16] = {};
+
+				p.d.resize(h + 16);
+				for (int i = 0; i < cw; i++) {
+					const uint8_t *const v = q + 16 * i;
+					uint64_t z[2];
+
+					memcpy(z, v, 16);
+					if (above && y ? !memcmp(v, v - stride, 16) : !(z[0] | z[1]))
+						continue;
+					map[i / 8] |= 0x80 >> (i % 8);
+					p.d.insert(p.d.end(), v, v + 16);
+				}
+				memcpy(&p.d[h], map, 16);
+			}
+		}
+	}
+	/* the row's Av1Filter masks, big-endian, PF_LF_MASK_STRIDE apart; a 64 row's
+	 * without the other half */
+	static Bytes lf_masks(const struct pf_spe_job *j)
+	{
+		Bytes m((size_t)PF_LF_MASK_STRIDE * j->lf_sb128w);
+		const int h = j->lf_sb128 ? -1 : j->lf_sby & 1;
+
+		for (int c = 0; c < j->lf_sb128w; c++) {
+			Av1Filter f = ((const Av1Filter *)(uintptr_t)j->lf_mask)[c];
+
+			for (int y = 0; h >= 0 && y < 32; y++) {
+				for (int s = 0; s < 3; s++) {
+					f.filter_y[0][y][s][!h] = 0;
+					if ((y >= 16) != h)
+						f.filter_y[1][y][s][0] = f.filter_y[1][y][s][1] = 0;
+				}
+				for (int s = 0; s < 2; s++) {
+					f.filter_uv[0][y][s][!h] = 0;
+					if ((y >= 8) != h)
+						f.filter_uv[1][y][s][0] = f.filter_uv[1][y][s][1] = 0;
+				}
+			}
+			swap_copy(&m[(size_t)PF_LF_MASK_STRIDE * c], (const uint8_t *)&f, 16 * PF_LF_MASK_QW, 2);
+		}
+		return m;
+	}
 	void pack_deblock(Pack &p, const struct pf_spe_job *j, struct pf_spe_job &k, uint32_t ea)
 	{
 		const int sbsz = 32 >> !j->lf_sb128, top = j->lf_sby > 0, b4s = j->lf_b4_stride;
 		const int n = std::min(j->lf_h4 - j->lf_sby * sbsz, sbsz);
 		Av1FilterLUT u = *(const Av1FilterLUT *)(uintptr_t)j->lf_lut;
 
-		for (int i = 0; i < 2; i++)
-			k.lf_level[i] = ea + top * 2 * b4s +
-				p.add((const uint8_t *)(uintptr_t)j->lf_level[i] - top * 2 * b4s,
-				      (size_t)(top + (i ? (n + 1) / 2 : n)) * 2 * b4s, 1);
-		/* only the filter masks of Av1Filter are read, 16 bit */
-		k.lf_mask = ea + p.add((const void *)(uintptr_t)j->lf_mask, sizeof(Av1Filter) * j->lf_sb128w, 2);
+		const size_t st = 2 * b4s, rows[2] = { (size_t)(top + n), (size_t)(top + (n + 1) / 2) };
+		const int wq[2] = { (2 * j->lf_w4 + 15) >> 4, (2 * ((j->lf_w4 + 1) >> 1) + 15) >> 4 };
+		const size_t lsz[2] = { rows[0] * st, rows[1] * st }, msz = (size_t)PF_LF_MASK_STRIDE * j->lf_sb128w;
+		const auto r = cur->scratch.room(c, lsz[0] + lsz[1] + msz + 256);
+		const uint32_t dst = r.first->ea + r.second;
+		const size_t h = (p.d.size() + 15) & ~(size_t)15;
+
+		/* packed (pf_spe.h), expanded by the SPU to card memory of the frame's */
+		cur->scratch.take(lsz[0] + lsz[1] + msz + 256);
+		p.d.resize(h + 16);
+		for (int i = 0; i < 2; i++) {
+			pack_rows(p, (const uint8_t *)(uintptr_t)j->lf_level[i] - top * st, rows[i], wq[i], st, true);
+			k.lf_level[i] = dst + (i ? (lsz[0] + 127) & ~(size_t)127 : 0) + top * st;
+		}
+		k.lf_mask = dst + ((lsz[0] + 127) & ~(size_t)127) + ((lsz[1] + 127) & ~(size_t)127);
+		pack_rows(p, lf_masks(j).data(), j->lf_sb128w, PF_LF_MASK_QW, PF_LF_MASK_STRIDE, false);
+		spurs_put_be32(&p.d[h], p.d.size() - h);
+		k.lf_packed = ea + h;
 		swa(u.sharp);
 		k.lf_lut = ea + p.add(&u, sizeof(u), 1, 128);
 	}
@@ -426,7 +494,7 @@ class Av1Card {
 		sw32(k.stride, k.lf_level);
 		swa(k.lf_level), sw(k.lf_mask), sw(k.lf_lut);
 		sw32(&k.lf_sby, &k.done);
-		sw(k.done);
+		sw(k.done), sw(k.lf_packed);
 		sw(k.status);
 		return k;
 	}
@@ -435,7 +503,7 @@ class Av1Card {
 	void finish(Group &g)
 	{
 		const double t = now_s();
-		std::vector<uint8_t> d(g.size);
+		Bytes d(g.size);
 
 		/* before its upload the memory holds older jobs */
 		{
@@ -503,7 +571,8 @@ class Av1Card {
 		}
 		uploaded.notify_all();
 	}
-	/* the filtered rows of a plane, all that join in one transfer */
+	/* the filtered rows of a plane that join in one transfer, once they are at least
+	 * DOWN_MIN bytes of luma or end the picture: few, large transfers */
 	void download(int p)
 	{
 		const double t = now_s();
@@ -511,15 +580,21 @@ class Av1Card {
 
 		{
 			std::lock_guard<std::mutex> l(m);
+			size_t n = 0;
 
-			while (!rows[p].empty() && (v.empty() || (rows[p].front()->pic == v[0]->pic &&
-								  rows[p].front()->y0 == v.back()->y1))) {
-				v.push_back(std::move(rows[p].front()));
-				rows[p].pop_front();
-			}
+			while (n < rows[p].size() && (!n || (rows[p][n]->pic == rows[p][0]->pic &&
+							     rows[p][n]->y0 == rows[p][n - 1]->y1)))
+				n++;
+			if (!n)
+				return;
+			const Picture *const pic = rows[p][0]->pic;
+
+			if (rows[p][n - 1]->y1 < pic->h && n == rows[p].size() &&
+			    (size_t)(rows[p][n - 1]->y1 - rows[p][0]->y0) * pic->stride[0] < DOWN_MIN)
+				return;
+			v.assign(rows[p].begin(), rows[p].begin() + n);
+			rows[p].erase(rows[p].begin(), rows[p].begin() + n);
 		}
-		if (v.empty())
-			return;
 		v[0]->pic->rows_down(p, v[0]->y0, v.back()->y1);
 		t_down[p] += now_s() - t;
 		for (auto &g : v)
@@ -582,6 +657,7 @@ public:
 
 		batch.clear();
 		cur->arena.reset();
+		cur->scratch.reset();
 		f = n;
 		frame = *f.irf;
 		frames++;

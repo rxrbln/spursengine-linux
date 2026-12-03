@@ -26,7 +26,7 @@ $(LIB): FORCE
 # the SPU programs; make decides what changed in the dav1d tree
 $(O)/spu/rc_spu: FORCE
 	@mkdir -p $(O)/spu
-	$(MAKE) -C $(DAV1D)/src/spe/spu O=$(O)/spu SPU_TOOLS=$(SPU) SPU_SYSROOT=$(SPUSYS) SPU_DEFS="-DSPE_RING_POLL -DSPE_CF_PACK"
+	$(MAKE) -C $(DAV1D)/src/spe/spu O=$(O)/spu SPU_TOOLS=$(SPU) SPU_SYSROOT=$(SPUSYS) SPU_DEFS="-DSPE_RING_POLL -DSPE_CF_PACK -DSPE_LF_PACK"
 
 # config.h for the backend, before the linking setup
 $(O)/headers:
@@ -36,7 +36,10 @@ $(O)/card-av1.o: card-av1.cpp $(T)/av1pack.hpp $(T)/mirror.hpp $(T)/ps3spe.hpp $
 		$(DAV1D)/src/spe/ir_spe.h $(DAV1D)/src/spe/pf_spe.h $(DAV1D)/src/spe/spe_ring.h | $(O)/headers
 	$(CXX) $(CXXALL) -c -o $@ $<
 
-$(O)/spu-images.o: spu-images.S $(O)/spu/rc_spu
+# built by the same make
+$(O)/spu/pf_spu: $(O)/spu/rc_spu ;
+
+$(O)/spu-images.o: spu-images.S $(O)/spu/rc_spu $(O)/spu/pf_spu
 	$(CC) -I$(O)/spu -Wa,-I$(O)/spu -c -o $@ $<
 
 # an archive: meson's own link tests do not have dav1d's symbols

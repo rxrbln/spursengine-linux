@@ -8,6 +8,7 @@
 #ifndef MIRROR_HPP
 #define MIRROR_HPP
 
+#include <new>
 #include "ps3spe.hpp"
 
 static void swap_copy(uint8_t *d, const uint8_t *s, size_t n, unsigned int el)
@@ -30,6 +31,25 @@ static void swap_copy(uint8_t *d, const uint8_t *s, size_t n, unsigned int el)
 				d[i + k] = s[i + el - 1 - k];
 	}
 }
+
+/* host memory for transfers: 128 byte aligned, which libspurs passes on without a bounce copy */
+template <class T> struct Align128 {
+	using value_type = T;
+	Align128() = default;
+	template <class U> Align128(const Align128<U> &) {}
+	T *allocate(size_t n)
+	{
+		void *p = aligned_alloc(128, (n * sizeof(T) + 127) & ~(size_t)127);
+
+		if (!p)
+			throw std::bad_alloc();
+		return (T *)p;
+	}
+	void deallocate(T *p, size_t) { free(p); }
+	template <class U> bool operator==(const Align128<U> &) const { return true; }
+	template <class U> bool operator!=(const Align128<U> &) const { return false; }
+};
+typedef std::vector<uint8_t, Align128<uint8_t>> Bytes;
 
 static double up_s, down_s;
 
