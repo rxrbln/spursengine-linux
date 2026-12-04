@@ -307,7 +307,7 @@ static void run_ip(Backend &b, struct ip_job *j)
 	k.col = b.col->ea + 128;
 	k.col_above = b.col->ea + 256;
 	sw(k.frame), sw(k.cmds), swa(k.ipred_edge), sw(k.claim), sw(k.progress), sw(k.col), sw(k.col_above);
-	sw32(&k.n, k.pad);
+	sw32(&k.n, &k.seq);
 	sw(k.status);
 	const uint32_t at = p.add(&k, sizeof(k), 1, 128);
 
