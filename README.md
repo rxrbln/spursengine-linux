@@ -344,19 +344,19 @@ x86 thread of dav1d without assembly (298 frames, null muxer):
 
 | Stream | 4 SPEs | x86 core, C |
 |---|---|---|
-| svt_720p | 56.7 | 40.1 |
-| aom_720p (128x128) | 47.6 | 36.2 |
+| svt_720p | 57.0 | 40.1 |
+| aom_720p (128x128) | 49.0 | 36.2 |
 | svt_1080p | 33.4 | 18.5 |
-| aom_1080p (128x128) | 30.3 | 19.3 |
+| aom_1080p (128x128) | 31.5 | 19.3 |
 
-Three frames are in flight (`--framedelay`, 1: 48.3, 31.9, 27.8 and 25.0 fps):
+Three frames are in flight (`--framedelay`, 1: 48.9, 33.1, 27.9 and 25.8 fps):
 the host is in the next frame's entropy while the SPEs finish the ones before.
 With damaged streams this reports and decodes errors like dav1d's frame
 threads, not like its single threaded mode. svt_720p needs about 17 ms of
 CDEF and restoration, 4 ms of deblocking, 15 ms of inter and 4 ms of intra
 reconstruction per frame, summed over the SPEs, which are 55 to 85 % busy;
-aom_1080p is limited by the reconstruction SPEs (84 % busy, inter
-prediction 33 ms per frame), its deblocking takes 20 ms.
+At 1080p the card link is the limit: per aom_1080p frame 58 transfers and
+24 other commands, 3.6 MB (3.1 MB the picture), the SPEs 60 to 80 % busy.
 
 The coefficients go up as bitmaps and nonzero quadwords, the deblocking's
 levels and masks packed against the row above (svt_720p 224 instead of
